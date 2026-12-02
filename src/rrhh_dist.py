@@ -1097,7 +1097,6 @@ def generar_rango_meses(desde=None, hasta=None, meses_atras: int = 12, meses_ade
         hasta = desde
     return lista_meses(desde, hasta)
 
-
 def cargar_cargos_config(conn, almacen: str | None = None) -> list[dict]:
     """Retorna lista plana de dicts de configuración de cargos para vistas que lo requieran."""
     periodos = cargar_periodos(conn, almacen)
@@ -1113,7 +1112,6 @@ def cargar_cargos_config(conn, almacen: str | None = None) -> list[dict]:
                 "cupos": c.get("cupos")
             })
     return filas
-
 
 def guardar_periodo_con_cargos(
     con,

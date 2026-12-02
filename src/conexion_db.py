@@ -2513,3 +2513,165 @@ def obtener_exentas_auditadas_por_almacen(mes_periodo: str):
     if not df_ej.empty:
         resultado["EJECUTIVOS COMERCIALES"] = total_ej
     return resultado
+
+# ============================================================
+# 🧑‍💼 EJECUTIVOS COMERCIALES (EJECOM): vínculo SAP ↔ RRHH
+# Llave = OSLP.SlpCode (codigo_vendedor). La cédula sigue siendo la
+# identidad de RRHH (inventarios / novedades / admin) y no se toca.
+# ============================================================
+SLP_EXCLUIDOS = (-1, 0)   # marcadores de SAP para "sin vendedor"
+
+
+def bootstrap_ejecom_vinculo():
+    """Idempotente. La columna slp_code ya existe; aquí se garantiza el
+    candado de unicidad: un SlpCode ↔ un colaborador, impuesto por PostgreSQL."""
+    with _pg_engine_bono().begin() as c:
+        c.execute(text("ALTER TABLE rrhh.colaboradores ADD COLUMN IF NOT EXISTS slp_code INTEGER"))
+        dup = c.execute(text("""
+            SELECT slp_code, COUNT(*) AS n
+            FROM rrhh.colaboradores
+            WHERE slp_code IS NOT NULL
+            GROUP BY slp_code HAVING COUNT(*) > 1
+        """)).fetchall()
+        if dup:
+            codigos = ", ".join(str(r[0]) for r in dup)
+            raise ValueError(
+                f"Hay SlpCode repetidos en rrhh.colaboradores ({codigos}). "
+                "Corrige esos duplicados antes de activar el candado de unicidad.")
+        c.execute(text("""
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_colaboradores_slp_code
+            ON rrhh.colaboradores (slp_code)
+            WHERE slp_code IS NOT NULL
+        """))
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def catalogo_ejecutivos_sap():
+    """Ejecutivos detectados en SAP (EJECOM) + su vínculo actual en RRHH.
+    Sin filtro de fechas: nadie que haya vendido alguna vez queda por fuera.
+    Excluye los marcadores vacíos (-1 / 0)."""
+    df = conn.query("""
+        SELECT v.codigo_vendedor                                AS slp_code,
+               MIN(v.nombre_vendedor)                           AS nombre_sap,
+               MAX(NULLIF(TRIM(v.documento_identidad), ''))      AS cedula_sap,
+               SUM(v.precio_sin_iva) FILTER (
+                   WHERE v.fecha_contabilizacion >= CURRENT_DATE - INTERVAL '12 months'
+               )                                                AS pvp_12m,
+               MIN(v.fecha_contabilizacion)::date                AS primera_venta,
+               MAX(v.fecha_contabilizacion)::date                AS ultima_venta,
+               COUNT(*)                                          AS lineas
+        FROM sap_raw.ventas_netas v
+        WHERE v.nombre_almacen IN ('EJECOM', 'EJECUTIVOS COMERCIALES')
+          AND v.codigo_vendedor IS NOT NULL
+          AND v.codigo_vendedor NOT IN (-1, 0)
+        GROUP BY v.codigo_vendedor
+        ORDER BY MIN(v.nombre_vendedor)
+    """, ttl=0)
+    if df.empty:
+        return df
+    df["slp_code"] = pd.to_numeric(df["slp_code"], errors="coerce")
+    df = df[df["slp_code"].notna()].copy()
+    df["slp_code"] = df["slp_code"].astype(int)
+    df["pvp_12m"] = pd.to_numeric(df["pvp_12m"], errors="coerce").fillna(0.0)
+
+    vinc = conn.query("""
+        SELECT id, cedula, nombre, slp_code, almacen_actual, cargo_actual, activo
+        FROM rrhh.colaboradores WHERE slp_code IS NOT NULL
+    """, ttl=0)
+    if not vinc.empty:
+        vinc = vinc.copy()
+        vinc["slp_code"] = pd.to_numeric(vinc["slp_code"], errors="coerce").astype("Int64")
+        vinc = vinc.rename(columns={"id": "colaborador_id", "cedula": "cedula_rrhh",
+                                    "nombre": "nombre_rrhh"})
+        df = df.merge(vinc, on="slp_code", how="left")
+    else:
+        for c in ("colaborador_id", "cedula_rrhh", "nombre_rrhh",
+                  "almacen_actual", "cargo_actual", "activo"):
+            df[c] = None
+    df["vinculado"] = df["colaborador_id"].notna()
+    hoy = pd.Timestamp.today().normalize()
+    df["reciente"] = df["ultima_venta"].apply(
+        lambda d: bool(pd.notna(d) and (hoy - pd.Timestamp(d)).days <= 90))
+    return df
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def mapa_ejecom_vinculos():
+    """{slp_code: {colaborador_id, cedula, nombre, activo}} — lo usará Repartición."""
+    df = conn.query("""
+        SELECT id, cedula, nombre, slp_code, activo
+        FROM rrhh.colaboradores WHERE slp_code IS NOT NULL
+    """, ttl=0)
+    out = {}
+    for _, r in df.iterrows():
+        try:
+            k = int(float(r["slp_code"]))
+        except (TypeError, ValueError):
+            continue
+        out[k] = {"colaborador_id": int(r["id"]), "cedula": str(r["cedula"]),
+                  "nombre": str(r["nombre"]), "activo": bool(r["activo"])}
+    return out
+
+
+def _auditar_ejecom(colaborador_id, accion, antes, despues, usuario,
+                    rol=None, nombre_usuario=None):
+    """Auditoría en la misma tabla que usa el módulo de Colaboradores."""
+    a = _json.dumps(_limpiar_para_json(antes), default=str) if antes is not None else None
+    d = _json.dumps(_limpiar_para_json(despues), default=str) if despues is not None else None
+    with _pg_engine_bono().begin() as c:
+        c.execute(text("""
+            INSERT INTO rrhh.rrhh_auditoria
+                (usuario, nombre_usuario, rol, accion, tabla, registro_id, antes, despues)
+            VALUES (:u, :nom, :rol, :acc, 'colaboradores', :r,
+                    CAST(:a AS jsonb), CAST(:d AS jsonb))
+        """), {"u": usuario, "nom": nombre_usuario or usuario, "rol": rol,
+               "acc": accion, "r": int(colaborador_id), "a": a, "d": d})
+
+
+def vincular_ejecom(colaborador_id, slp_code, usuario, rol=None, nombre_usuario=None):
+    """Vincula un colaborador existente con un ejecutivo de SAP.
+    Tres candados: el colaborador existe · el SlpCode es válido · el SlpCode no lo usa otro."""
+    cid = _entero(colaborador_id)
+    try:
+        slp = int(float(slp_code))
+    except (TypeError, ValueError):
+        raise ValueError("El código SAP (SlpCode) no es válido.")
+    if slp in SLP_EXCLUIDOS:
+        raise ValueError("Ese código SAP es un marcador vacío, no un ejecutivo.")
+    with _pg_engine_bono().begin() as c:
+        col = c.execute(text("""
+            SELECT id, cedula, nombre, slp_code FROM rrhh.colaboradores WHERE id = :i
+        """), {"i": cid}).mappings().first()
+        if col is None:
+            raise ValueError("El colaborador no existe.")
+        otro = c.execute(text("""
+            SELECT id, nombre, cedula FROM rrhh.colaboradores
+            WHERE slp_code::text = :s AND id <> :i
+        """), {"s": str(slp), "i": cid}).mappings().first()
+        if otro is not None:
+            raise ValueError(f"El ejecutivo SAP {slp} ya está vinculado a "
+                             f"{otro['nombre']} (CC {otro['cedula']}).")
+        c.execute(text("UPDATE rrhh.colaboradores SET slp_code = :s WHERE id = :i"),
+                  {"s": slp, "i": cid})
+    _auditar_ejecom(cid, "VINCULAR_SAP", {"slp_code": col["slp_code"]},
+                    {"slp_code": slp}, usuario, rol, nombre_usuario)
+    catalogo_ejecutivos_sap.clear()
+    mapa_ejecom_vinculos.clear()
+    return slp
+
+
+def desvincular_ejecom(colaborador_id, usuario, rol=None, nombre_usuario=None):
+    """Quita el vínculo. El colaborador, su cédula y sus movimientos NO se tocan."""
+    cid = _entero(colaborador_id)
+    with _pg_engine_bono().begin() as c:
+        col = c.execute(text("""
+            SELECT id, nombre, slp_code FROM rrhh.colaboradores WHERE id = :i
+        """), {"i": cid}).mappings().first()
+        if col is None:
+            raise ValueError("El colaborador no existe.")
+        c.execute(text("UPDATE rrhh.colaboradores SET slp_code = NULL WHERE id = :i"),
+                  {"i": cid})
+    _auditar_ejecom(cid, "DESVINCULAR_SAP", {"slp_code": col["slp_code"]},
+                    {"slp_code": None}, usuario, rol, nombre_usuario)
+    catalogo_ejecutivos_sap.clear()
+    mapa_ejecom_vinculos.clear()

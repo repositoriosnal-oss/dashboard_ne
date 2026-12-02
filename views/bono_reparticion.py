@@ -42,6 +42,8 @@ from src.conexion_db import (
     resolver_periodo_bono,
     _match_intervalo,
     obtener_decision_contabilidad,
+    catalogo_ejecutivos_sap,
+    mapa_ejecom_vinculos,
 )
 
 # ============================================================
@@ -142,6 +144,123 @@ def cargar_ventas_sap():
         df["fecha"] = pd.to_datetime(df["fecha"], errors="coerce")
         df["exentas"] = pd.to_numeric(df["exentas"], errors="coerce").fillna(0.0)
     return df
+
+
+# ============================================================
+# 🧑‍💼 EJECOM — evaluación INDIVIDUAL (réplica de Conciliación)
+# ============================================================
+EJECOM_COD = "EJECOM"
+EJECOM_NOM = "EJECUTIVOS COMERCIALES"
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def ventas_ejecutivos_mes(desde_d, hasta_d):
+    """PVP, costo, rentabilidad y exentas de CADA ejecutivo (por SlpCode)."""
+    q = """
+        SELECT codigo_vendedor AS slp_code,
+               MIN(nombre_vendedor) AS nombre_sap,
+               SUM(precio_sin_iva) AS pvp,
+               SUM(costo_total)    AS costo,
+               SUM(rentabilidad)   AS rentabilidad,
+               SUM(precio_sin_iva) FILTER (WHERE tax_code IN ('IVAEXE','IVDEXE','IVAIEXE')) AS exentas
+        FROM sap_raw.ventas_netas
+        WHERE nombre_almacen IN ('EJECOM','EJECUTIVOS COMERCIALES')
+          AND fecha_contabilizacion::date BETWEEN :d AND :h
+          AND codigo_vendedor IS NOT NULL AND codigo_vendedor NOT IN (-1, 0)
+        GROUP BY codigo_vendedor
+    """
+    df = conn.query(q, params={"d": desde_d, "h": hasta_d}, ttl=0)
+    cols = ["slp_code", "nombre_sap", "pvp", "costo", "rentabilidad", "exentas"]
+    if df.empty:
+        return pd.DataFrame(columns=cols)
+    df["slp_code"] = pd.to_numeric(df["slp_code"], errors="coerce")
+    df = df[df["slp_code"].notna()].copy()
+    df["slp_code"] = df["slp_code"].astype(int)
+    for c in ("pvp", "costo", "rentabilidad", "exentas"):
+        df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0.0)
+    return df
+
+
+def construir_liquidacion_ejecutivos(desde_d, hasta_d, pm_str, meta_ind, escala_df, factor_ex):
+#    """Mismo universo y fórmulas que Conciliación:
+#    · Valor Bono = liquidación propia × factor_pool
+#    · Escala de ALMACEN; si es negativa → recibe (1 + escala)
+#    · Meta adicional: base = SU meta individual, bloque y % compartidos
+#    · Exentas auditadas por comercial sobre su propio PVP
+#    """
+    cat = catalogo_ejecutivos_sap()
+    nom2slp = ({str(r["nombre_sap"]).strip().upper(): int(r["slp_code"])
+                for _, r in cat.iterrows()} if not cat.empty else {})
+    vinc = mapa_ejecom_vinculos()
+
+    pag = cargar_bonos_pagos()
+    liq_por_slp, pagos_sin_ejec = {}, 0.0
+    if not pag.empty and "estado_comision" in pag.columns:
+        p = pag[(pag["estado_comision"] == "Pago Aplicado en el Mes")
+                & (pag["nombre_almacen"] == EJECOM_NOM)]
+        p = p[(p["fecha_aplicacion"].dt.date >= desde_d) &
+              (p["fecha_aplicacion"].dt.date <= hasta_d)].copy()
+        p["_slp"] = p["nom_empleado"].astype(str).str.strip().str.upper().map(nom2slp)
+        liq_por_slp = {int(k): float(v) for k, v in
+                       p.dropna(subset=["_slp"]).groupby("_slp")["liquidacion_ok"].sum().items()}
+        pagos_sin_ejec = float(p[p["_slp"].isna()]["liquidacion_ok"].sum())
+
+    pool = calcular_distribucion_bono_almacen(desde_d, hasta_d, [EJECOM_NOM])
+    pool_pagos = float(pool["liq_pagos"].sum()) if not pool.empty else 0.0
+    pool_valor = float(pool["Total_Bono"].sum()) if not pool.empty else 0.0
+    factor_pool = (pool_valor / pool_pagos) if pool_pagos > 0 else 0.0
+
+    meta_bloque = float(periodo_general["meta_adic_bloque"])
+    meta_pct = float(periodo_general["meta_adic_pct"])
+
+    vta = ventas_ejecutivos_mes(desde_d, hasta_d)
+    filas = []
+    for _, r in vta.iterrows():
+        slp, nom_sap = int(r["slp_code"]), str(r["nombre_sap"])
+        pvp, costo, rent = float(r["pvp"]), float(r["costo"]), float(r["rentabilidad"])
+        ex_raw = float(r["exentas"])
+        pct_rent = (rent / costo * 100.0) if costo else 0.0
+        escala = float(aplicar_escala_rent(pct_rent / 100.0, escala_df))
+        escala_norm = escala if escala >= 0 else (1.0 + escala)   # igual que Conciliación
+        liq_propia = float(liq_por_slp.get(slp, 0.0))
+        valor_bono = liq_propia * factor_pool
+        cumple = bool(pvp >= float(meta_ind))
+        dif = pvp - float(meta_ind)
+        pct_adic = float(np.trunc(dif / meta_bloque) * meta_pct) if dif > 0 else 0.0
+        bono_total = valor_bono * escala_norm
+        bono_final = bono_total * (1.0 + pct_adic) if cumple else 0.0
+        ex_aud = obtener_decision_contabilidad(pm_str, EJECOM_NOM, nom_sap)
+        ex_fin = float(ex_aud) if ex_aud is not None else ex_raw
+        pct_ex = (ex_fin / pvp) if pvp else 0.0
+        info = vinc.get(slp)
+        filas.append({
+            "slp_code": slp, "nombre_sap": nom_sap,
+            "colaborador_id": int(info["colaborador_id"]) if info else None,
+            "cedula": str(info["cedula"]) if info else "",
+            "nombre_rrhh": str(info["nombre"]) if info else "",
+            "vinculado": info is not None,
+            "pvp": pvp, "meta": float(meta_ind),
+            "cumplimiento": (pvp / float(meta_ind) * 100.0) if meta_ind else 0.0,
+            "cumple": cumple, "rent_costo": pct_rent,
+            "escala_raw": escala * 100.0, "escala_norm": escala_norm,
+            "bloques": int(np.trunc(dif / meta_bloque)) if dif > 0 else 0,
+            "pct_adic": pct_adic,
+            "liq_pagos": liq_propia, "valor_bono": valor_bono,
+            "bono_final": bono_final,
+            "exentas_sap": ex_raw, "exentas_auditadas": ex_fin,
+            "pct_desc_exentas": pct_ex * float(factor_ex),
+        })
+    df = pd.DataFrame(filas)
+    # Int64 nullable: los sin vincular quedan como pd.NA (no NaN float)
+    if not df.empty and "colaborador_id" in df.columns:
+        df["colaborador_id"] = pd.array(df["colaborador_id"], dtype="Int64")
+    atribuido = float(df["valor_bono"].sum()) if not df.empty else 0.0
+    info_pool = {"pool_valor": pool_valor, "pool_pagos": pool_pagos,
+                 "factor_pool": factor_pool, "atribuido": atribuido,
+                 "no_atribuido": pool_valor - atribuido,
+                 "pagos_sin_ejecutivo": pagos_sin_ejec}
+    return df, info_pool
+
 
 # ============================================================
 # CARGA DE CATÁLOGOS BASE
@@ -340,6 +459,9 @@ def recalcular_cascada_colaboradores(df: pd.DataFrame, map_liq: dict) -> pd.Data
     out = df.copy()
 
     def _liq(r):
+        k = r.get("liq_key")
+        if k and k in map_liq:
+            return map_liq[k]
         return (map_liq.get(r["almacen_nombre"])
                 or map_liq.get(r["almacen_codigo"]) or {})
 
@@ -422,8 +544,76 @@ for alm in ALMACENES_DB:
     )
     todos_los_colaboradores.extend(filas_alm)
 
+# ============================================================
+# 🧑‍💼 EJECOM: cada ejecutivo es "un almacén de una sola persona"
+# ============================================================
+meta_ind = float(periodo_general.get("meta_ejecutivo_mensual", 430_000_000) or 430_000_000)
+factor_ex_ej = float(periodo_general["factor_desc_exentas"])
+df_ej, INFO_EJ = construir_liquidacion_ejecutivos(
+    desde, hasta, periodo_mes_str, meta_ind, rangos_escala, factor_ex_ej)
+
+LIQ_EJ, filas_ej = {}, []
+if not df_ej.empty:
+    rep_ej = None
+    try:
+        rep_ej = dist.calcular_reparto_mes(
+            almacen=EJECOM_COD, mes=mes_date, periodos=PERIODOS_DIST,
+            cargos_config=CARGOS_CONFIG, asignaciones=ASIGNACIONES,
+            modo=dist.MODO_INDIVIDUAL)
+    except Exception as e:
+        st.warning(f"No se pudo leer la distribución de EJECOM: {e}")
+    if rep_ej:
+        try:
+            filas_ej = reparto.consolidar_reparticion_almacen(
+                almacen_codigo=EJECOM_COD, almacen_nombre=EJECOM_NOM, mes=mes_date,
+                valor_bono_almacen=INFO_EJ["pool_valor"],
+                bono_final_almacen=INFO_EJ["pool_valor"],
+                aplica_meta=True, reparto_dist=rep_ej,
+                descuentos_inv=DESCUENTOS_INV, novedades_rrhh=NOVEDADES_RRHH,
+                config_faltas=CONFIG_FALTAS, novedades_admin=NOVEDADES_ADMIN)
+        except Exception as e:
+            st.warning(f"No se pudieron consolidar las deducciones de EJECOM: {e}")
+
+    ej_por_cid = {int(r["colaborador_id"]): r for _, r in df_ej.iterrows()
+                  if pd.notna(r["colaborador_id"])}
+    for f in filas_ej:
+        cid = int(f.get("colaborador_id", 0) or 0)
+        r = ej_por_cid.get(cid)
+        f["pct_efectivo"] = 100.0          # recibe su bono completo
+        if r is None:
+            f["bono_base"] = 0.0
+            f["liq_key"] = f"EJECOM::sin_vinculo::{cid}"
+            LIQ_EJ[f["liq_key"]] = {"aplica": False, "pct_rent": 0.0,
+                                    "pct_adic": 0.0, "pct_desc_exentas": 0.0}
+        else:
+            f["bono_base"] = float(r["valor_bono"])
+            f["liq_key"] = f"EJECOM::{int(r['slp_code'])}"
+            LIQ_EJ[f["liq_key"]] = {
+                "aplica": bool(r["cumple"]),
+                "pct_rent": float(r["escala_norm"]),
+                "pct_adic": float(r["pct_adic"]),
+                "pct_desc_exentas": float(r["pct_desc_exentas"])}
+        todos_los_colaboradores.append(f)
+
+# Vista de almacenes para tarjetas/resumen: EJECOM = SUMA de los individuos
+MAP_LIQ_VIEW = {k: dict(v) for k, v in MAP_LIQ_ALM.items()}
+if not df_ej.empty:
+    pagables = df_ej[df_ej["vinculado"]]
+    vb = float(pagables["valor_bono"].sum())
+    adic_pond = (float((pagables["pct_adic"] * pagables["valor_bono"]).sum()) / vb) if vb else 0.0
+    MAP_LIQ_VIEW.setdefault(EJECOM_NOM, {"pvp": 0.0, "aplica": False, "rent_costo": 0.0,
+                                         "valor_bono": 0.0, "bono_final": 0.0,
+                                         "pct_adic": 0.0, "pct_rent": 0.0,
+                                         "pct_desc_exentas": 0.0})
+    MAP_LIQ_VIEW[EJECOM_NOM].update({
+        "pvp": float(df_ej["pvp"].sum()),
+        "bono_final": float(pagables["bono_final"].sum()),
+        "aplica": bool(pagables["cumple"].any()),
+        "pct_adic": adic_pond,
+    })
+
 df_colabs_total = pd.DataFrame(todos_los_colaboradores)
-df_colabs_total = recalcular_cascada_colaboradores(df_colabs_total, MAP_LIQ_ALM)
+df_colabs_total = recalcular_cascada_colaboradores(df_colabs_total, {**MAP_LIQ_ALM, **LIQ_EJ})
 
 # Filtrado según selector
 if alm_sel_label != TODOS_ALMS:
@@ -444,10 +634,10 @@ if busqueda_colab.strip() and not df_filtrado.empty:
 # ============================================================
 # TARJETAS DE MÉTRICAS GLOBALES SUPERIORES
 # ============================================================
-alms_aplicaron = sum(1 for v in MAP_LIQ_ALM.values() if v["aplica"])
+alms_aplicaron = sum(1 for v in MAP_LIQ_VIEW.values() if v["aplica"])
 alms_no_aplicaron = len(MAP_LIQ_ALM) - alms_aplicaron
 
-total_pvp_red = sum(v["pvp"] for v in MAP_LIQ_ALM.values())
+total_pvp_red = sum(v["pvp"] for v in MAP_LIQ_VIEW.values())
 total_bono_base_red = sum(v["valor_bono"] for v in MAP_LIQ_ALM.values())
 total_bono_final_red = sum(v["bono_final"] for v in MAP_LIQ_ALM.values())
 
@@ -486,8 +676,69 @@ tab_reparto_persona, tab_resumen_almacen, tab_auditoria_desc = st.tabs([
 # ------------------------------------------------------------
 with tab_reparto_persona:
     st.subheader(f"Liquidación Individual · {alm_sel_label}")
+    if not df_ej.empty:
+        with st.expander("🧑‍💼 Ejecutivos Comerciales · evaluación individual y cuadre", expanded=True):
+            c1, c2, c3, c4 = st.columns(4)
+            c1.metric("Pool EJECOM", f"${INFO_EJ['pool_valor']:,.2f}")
+            c2.metric("Factor de reparto", f"{INFO_EJ['factor_pool']:.6f}", "pool ÷ liquidación de pagos")
+            c3.metric("Meta individual", f"${meta_ind:,.0f}")
+            c4.metric("No atribuido", f"${INFO_EJ['no_atribuido']:,.2f}",
+                      "pagos sin ejecutivo con ventas", delta_color="inverse")
+            st.caption(
+                f"Meta base individual por Ejecutivo Comercial **{fmt_cop_dec(meta_ind)}**"                                
+#                f"Meta adicional: base **{fmt_cop_dec(meta_ind)}** (su meta individual), "
+#                f"bloque {fmt_cop_dec(float(periodo_general['meta_adic_bloque']))} al "
+#                f"{float(periodo_general['meta_adic_pct'])*100:.0f}%. "
+#                "Escala: la misma de almacenes que usa Conciliación; si es negativa, el ejecutivo "
+#                "recibe (1 + escala) y en la tabla se muestra el % que efectivamente recibe."
+                )
+
+            sin_vinc = df_ej[(~df_ej["vinculado"]) & (df_ej["valor_bono"] > 0)]
+            if not sin_vinc.empty:
+                st.warning("⚠ Ejecutivos con Valor **⚠ sin vincular** en columna Ejecutivo " 
+                           "(el valor del bono es igual a $0 hasta vincularse; NO se reparte entre los demás)"
+#                           + ", ".join(f"{r['nombre_sap']} (SlpCode {r['slp_code']}, "
+#                                       f"${r['valor_bono']:,.0f})" for _, r in sin_vinc.iterrows())
+                )
+
+            presentes = {int(f.get("colaborador_id", 0) or 0) for f in filas_ej}
+            sin_asig = df_ej[(df_ej["vinculado"]) & (~df_ej["colaborador_id"].isin(presentes))]
+            if not sin_asig.empty:
+                st.warning("⚠ Vinculados **sin asignación vigente** en el mes (no aparecen en la tabla): "
+                           + ", ".join(sin_asig["nombre_rrhh"].astype(str)))
+
+            vista = df_ej.copy()
+            vista["Ejecutivo"] = np.where(vista["vinculado"],
+                                          vista["nombre_rrhh"] + " · CC " + vista["cedula"],
+                                          vista["nombre_sap"] + " · ⚠ sin vincular")
+            st.dataframe(
+                vista[["Ejecutivo", "slp_code", "pvp", "cumplimiento", "cumple", "rent_costo",
+                       "escala_raw", "bloques", "pct_adic", "liq_pagos", "valor_bono",
+                       "exentas_auditadas", "bono_final"]]
+                .rename(columns={"slp_code": "SlpCode", "pvp": "PVP del mes",
+                                 "cumplimiento": "% de la meta", "cumple": "¿Cumple?",
+                                 "rent_costo": "% Rent/Costo", "escala_raw": "% Escala",
+                                 "bloques": "Bloques", "pct_adic": "% Meta Adic",
+                                 "liq_pagos": "Liquidación propia", "valor_bono": "Valor Bono",
+                                 "exentas_auditadas": "Exentas auditadas", "bono_final": "Bono Final"}),
+                use_container_width=True, hide_index=True,
+                column_config={
+                    "PVP del mes": st.column_config.NumberColumn(format="$%,.2f"),
+                    "% de la meta": st.column_config.NumberColumn(format="%.1f%%"),
+                    "% Rent/Costo": st.column_config.NumberColumn(format="%.2f%%"),
+                    "% Escala": st.column_config.NumberColumn(format="%.2f%%"),
+                    "% Meta Adic": st.column_config.NumberColumn(format="%.2f%%"),
+                    "Liquidación propia": st.column_config.NumberColumn(format="$%,.2f"),
+                    "Valor Bono": st.column_config.NumberColumn(format="$%,.2f"),
+                    "Exentas auditadas": st.column_config.NumberColumn(format="$%,.2f"),
+                    "Bono Final": st.column_config.NumberColumn(format="$%,.2f"),
+                })
+#            st.caption(f"Cuadre: atribuido ${INFO_EJ['atribuido']:,.2f} + no atribuido "
+#                       f"${INFO_EJ['no_atribuido']:,.2f} = pool ${INFO_EJ['pool_valor']:,.2f}. "
+#                       "El 'Bono Final' de esta tabla debe coincidir con el 'Bono Final (Bruto)' "
+#                       "de la tabla por colaborador.")
     st.caption(
-        "Consolida el Bono Base, el adicional por superar meta (BONO FINAL), y la secuencia de deducciones "
+        "Consolidado del Bono Base, el adicional por superar meta, y la secuencia de deducciones "
         "(Inventarios $, Faltas %, Ausencias % y Novedades Gerencia %) para obtener el **Bono Neto a Pagar**."
     )
 
@@ -497,9 +748,10 @@ with tab_reparto_persona:
                       if a.get("modo_bono", dist.MODO_PORCENTAJE) != dist.MODO_INDIVIDUAL
                       and a["codigo"] not in alms_con_gente]
     if alms_sin_gente:
-        st.caption("ℹ️ Tabla por colaborador: solo aparecen almacenes con personas asignadas en el mes. "
-                   "Sin colaboradores asignados: " + ", ".join(alms_sin_gente) +
-                   ". Su Valor Bono y cumplimiento se consultan en 'Resumen y Cumplimiento por Almacén'.")
+        st.caption("ℹ️ Tabla por colaborador: solo se presentan los almacenes con personas asignadas en el mes. "
+                   "Los almacenes sin colaboradores asignados son: " + ", ".join(alms_sin_gente)
+#                  + ". Su Valor Bono y cumplimiento se consultan en 'Resumen y Cumplimiento por Almacén'."
+                   )
 
     if df_filtrado.empty:
         st.info("No se encontraron registros de colaboradores para los filtros seleccionados.")
@@ -576,9 +828,10 @@ with tab_reparto_persona:
                 "BONO NETO A PAGAR ($)": st.column_config.NumberColumn(format="$%,.2f"),
             }
         )
-        st.caption("ℹ️ % Efectivo suma 100% por cada almacén (con todos los almacenes verás N×100%). "
-                   "Desc. Ausencias se calcula sobre (Bruto − Exentas − Inventarios); "
-                   "Faltas y Gerencia sobre el Bruto. El CSV descargable incluye todas las columnas.")
+        st.caption("ℹ️  El CSV descargable incluye todas las columnas.")
+#                   "% Efectivo suma 100% por cada almacén (con todos los almacenes verás N×100%). "
+#                   "Desc. Ausencias se calcula sobre (Bruto − Exentas − Inventarios); "
+#                   "Faltas y Gerencia sobre el Bruto. El CSV descargable incluye todas las columnas.")
 
         # Botón de Descarga
         csv_colabs = df_tabla_final.to_csv(index=False).encode("utf-8-sig")
@@ -651,7 +904,7 @@ with tab_resumen_almacen:
         cod = alm["codigo"]
         nom = alm["nombre"]
         modo = alm.get("modo_bono", dist.MODO_PORCENTAJE)
-        liq = MAP_LIQ_ALM.get(nom, {
+        liq = MAP_LIQ_VIEW.get(nom, {
             "pvp": 0.0, "aplica": False, "rent_costo": 0.0, "valor_bono": 0.0, "bono_final": 0.0, "pct_adic": 0.0
         })
 

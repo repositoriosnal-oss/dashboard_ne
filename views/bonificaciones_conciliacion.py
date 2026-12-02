@@ -146,6 +146,11 @@ pool_desc = float(pool["descuento_liq"].sum()) if not pool.empty else 0.0
 pool_valor = float(pool["Total_Bono"].sum()) if not pool.empty else 0.0
 factor_pool = (pool_valor / pool_pagos) if pool_pagos > 0 else 0.0
 
+# 🆕 Meta adicional de EJECOM: la base es SU meta individual (430 M), no la de la red.
+#    El bloque ($100 M) y el % (6 %) sí son los mismos que usan los almacenes.
+META_BLOQUE_EJ = float(periodo_general["meta_adic_bloque"])
+META_PCT_EJ    = float(periodo_general["meta_adic_pct"])
+
 df_ventas_ej = conn.query("""
     SELECT nombre_vendedor, MAX(documento_identidad) AS cedula,
            SUM(precio_sin_iva) AS pvp, SUM(costo_total) AS costo, SUM(rentabilidad) AS rentabilidad,
@@ -164,6 +169,10 @@ for _, r in df_ventas_ej.iterrows():
     pct_bono = aplicar_escala_rent(pct_rent / 100.0, rangos_escala)
     valor_bono = float(liq_ej.get(nom, 0.0)) * factor_pool
     bono_total = valor_bono * pct_bono if pct_bono >= 0 else valor_bono * (1.0 + pct_bono)
+    # 🆕 cada bloque de $100 M por encima de SU meta individual suma 6 %
+    dif_ej = pvp - META_EJECUTIVO_MENSUAL
+    pct_adic_ej = float(np.trunc(dif_ej / META_BLOQUE_EJ) * META_PCT_EJ) if dif_ej > 0 else 0.0
+    bono_final_ej = bono_total * (1.0 + pct_adic_ej) if cumple else 0.0
     dec_ej = dec_pesos("comercial", EJECOM_NOM, nom)
     filas_ej.append({
         "Ejecutivo": nom, "Cédula": r["cedula"], "PVP": pvp, "Meta": META_EJECUTIVO_MENSUAL,
@@ -172,8 +181,9 @@ for _, r in df_ventas_ej.iterrows():
         "PVP_faltante": max(0.0, META_EJECUTIVO_MENSUAL - pvp),
         "% Rent (Costo)": pct_rent, "% Bono": pct_bono * 100.0,
         "Valor_Bono": valor_bono, "Bono_Total": bono_total,
-        "Bono_si_cumpliera": bono_total, "% Meta_Adic": 0.0,
-        "Bono_Final": bono_total if cumple else 0.0,
+        "Bono_Final": bono_final_ej,          # antes: bono_total if cumple else 0.0
+        "% Meta_Adic": pct_adic_ej * 100.0,   # antes: 0.0
+        "Bono_si_cumpliera": bono_total * (1.0 + pct_adic_ej),
         "Liq_Pagos": float(liq_ej.get(nom, 0.0)),          # liquidación de pagos propia del ejecutivo
         "Exentas_SAP": float(r["exentas"] or 0.0),         # exentas calculadas por SAP
         "Decision_Cont": dec_ej,                           # corrección de Contabilidad (None si no hay)

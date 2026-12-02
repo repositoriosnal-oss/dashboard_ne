@@ -12,8 +12,16 @@ import pandas as pd
 import streamlit as st
 from openpyxl.worksheet.datavalidation import DataValidation
 from sqlalchemy import text
+from src.conexion_db import conn, bootstrap_ejecom_vinculo
 
-from src.conexion_db import conn
+from src.conexion_db import (
+    conn,
+    bootstrap_ejecom_vinculo,
+    catalogo_ejecutivos_sap,
+    mapa_ejecom_vinculos,
+    vincular_ejecom,
+    desvincular_ejecom,
+)
 from src.rrhh import ROLES_RRHH_CARGUE, auditar_rrhh
 
 st.set_page_config(page_title="Colaboradores RRHH", layout="wide")
@@ -56,6 +64,13 @@ with conn.session as con:
     ]:
         con.execute(text(ddl))
     con.commit()
+
+# Candado de unicidad del vínculo SAP (un SlpCode ↔ un colaborador)
+try:
+    bootstrap_ejecom_vinculo()
+except Exception as e:
+    st.error(f"No se pudo preparar el vínculo SAP de ejecutivos comerciales: {e}")
+    st.stop()
 
 # ============================================================
 # HELPERS DE NEGOCIO (misma transacción => sin solapes falsos)
@@ -216,6 +231,41 @@ def construir_plantilla():
     return buf.getvalue()
 
 # ============================================================
+# VÍNCULO SAP DE EJECUTIVOS COMERCIALES (helpers de interfaz)
+# ============================================================
+SIN_VINCULO = "— Sin vínculo SAP por ahora —"
+
+
+def _etq_sap(r) -> str:
+    """Etiqueta del selector: SlpCode · nombre · cédula SAP (si existe) · PVP · última venta."""
+    try:
+        fv = pd.Timestamp(r["ultima_venta"]).strftime("%d/%m/%Y") if pd.notna(r["ultima_venta"]) else "s/d"
+    except Exception:
+        fv = "s/d"
+    ced = r.get("cedula_sap")
+    extra = f" · CC {ced}" if pd.notna(ced) and str(ced).strip() else ""
+    warn = "" if bool(r.get("reciente")) else " · ⚠ sin ventas recientes"
+    return (f"SlpCode {int(r['slp_code'])} · {r['nombre_sap']}{extra} "
+            f"· PVP 12 m ${float(r['pvp_12m'] or 0):,.0f} · última venta {fv}{warn}")
+
+
+def _autocompletar_desde_sap():
+    """on_change del selector: copia nombre (y cédula si SAP la trae).
+    Se ejecuta ANTES del rerun, por eso puede escribir en las claves de los widgets."""
+    etq = st.session_state.get("new_slp_sel")
+    cat = st.session_state.get("_cat_ejecom")
+    if not etq or etq == SIN_VINCULO or cat is None or cat.empty:
+        return
+    fila = cat[cat["_etq"] == etq]
+    if fila.empty:
+        return
+    r = fila.iloc[0]
+    st.session_state["new_nom"] = str(r["nombre_sap"])
+    ced = r.get("cedula_sap")
+    if pd.notna(ced) and str(ced).strip():
+        st.session_state["new_ced"] = str(ced).strip()
+
+# ============================================================
 # PESTAÑAS
 # ============================================================
 tab_res, tab_new, tab_edit, tab_hist = st.tabs(
@@ -226,7 +276,7 @@ tab_res, tab_new, tab_edit, tab_hist = st.tabs(
 # ------------------------------------------------------------
 with tab_res:
     df = conn.query("""
-        SELECT c.id, c.cedula, c.nombre,
+        SELECT c.id, c.cedula, c.nombre, c.slp_code,
                COALESCE(c.almacen_actual, a.almacen) AS almacen,
                COALESCE(c.cargo_actual, a.cargo) AS cargo,
                c.fecha_ingreso, c.en_prueba, c.prueba_inicio, c.prueba_fin,
@@ -252,6 +302,22 @@ with tab_res:
         fe = f3.multiselect("Estado", ["ACTIVO", "INACTIVO"], default=["ACTIVO", "INACTIVO"])
         v = df.copy()
         v["estado"] = v["activo"].map({True: "ACTIVO", False: "INACTIVO"})
+        
+        # Vínculo SAP visible y aviso de ejecutivos sin vincular
+        v["vinculo_sap"] = v.apply(
+            lambda r: (f"SlpCode {int(float(r['slp_code']))}" if pd.notna(r["slp_code"])
+                       else ("⚠ SIN VÍNCULO" if r["almacen"] == "EJECOM" else "—")), axis=1)
+        _ej = df[df["almacen"] == "EJECOM"]
+        _ej_sin = _ej[_ej["slp_code"].isna()]
+        if len(_ej_sin):
+            st.warning(f"⚠ {len(_ej_sin)} ejecutivo(s) comercial(es) **sin vínculo SAP**: "
+                       + ", ".join(_ej_sin["nombre"].astype(str).head(8))
+                       + ". Vincúlalos en **Editar / Movimientos ▸ Vínculo con SAP**; "
+                         "hasta entonces no reciben bono.")
+        solo_sin = st.checkbox("Ver solo EJECOM sin vínculo SAP", key="res_solo_sin_vinculo")
+        if solo_sin:
+            v = v[(v["almacen"] == "EJECOM") & (v["slp_code"].isna())]
+        
         if fa: v = v[v["almacen"].isin(fa)]
         if fc: v = v[v["cargo"].isin(fc)]
         if fe: v = v[v["estado"].isin(fe)]
@@ -266,21 +332,60 @@ with tab_new:
     modo = st.radio("Cómo cargar", ["Formulario individual", "Carga masiva (Excel)"], horizontal=True)
     if modo.startswith("Formulario"):
         # Widgets FUERA del form para render dinámico; el form solo agrupa el submit.
-        c1, c2, c3 = st.columns(3)
-        ced = c1.text_input("Cédula *", key="new_ced")
-        nom = c2.text_input("Nombre completo *", key="new_nom")
-        f_ing = c3.date_input("Fecha de ingreso *", value=None, key="new_fing")
+        # 1) Primero el destino: define si es un ejecutivo comercial (EJECOM).
         c1, c2, c3 = st.columns(3)
         alm = c1.selectbox("Almacén *", ALMACENES, format_func=lambda x: f"{x[0]} - {x[1]}",
                            index=None, key="new_alm")
         car = c2.selectbox("Cargo *", CARGOS, index=None, key="new_car")
         prb = c3.radio("Periodo de prueba", ["NO", "SI"], horizontal=True, key="new_prb")
+
+        # 2) Si es EJECOM, la identidad comercial viene del catálogo de SAP (llave = SlpCode).
+        slp_sel, sin_ventas = None, False
+        if alm and alm[0] == "EJECOM":
+            cat = catalogo_ejecutivos_sap()
+            if cat.empty:
+                st.warning("No hay ejecutivos detectados en SAP (EJECOM). Sincroniza SAP o "
+                           "créalo sin vínculo y vincúlalo después.")
+                sin_ventas = st.checkbox("Confirmo que aún no tiene ventas en SAP", key="new_sin_ventas")
+            else:
+                cat = cat.copy()
+                cat["_etq"] = cat.apply(_etq_sap, axis=1)
+                st.session_state["_cat_ejecom"] = cat
+                libres = cat[~cat["vinculado"]]
+                st.caption(f"Catálogo SAP: **{len(cat)}** ejecutivos · **{len(libres)}** sin vincular. "
+                           "La cédula la aporta RRHH: SAP casi nunca la tiene registrada.")
+                if libres.empty:
+                    st.info("Todos los ejecutivos de SAP ya están vinculados. "
+                            "Si falta alguien, revisa el Resumen o sincroniza SAP.")
+                    sin_ventas = st.checkbox("Crear sin vínculo SAP", key="new_sin_ventas")
+                else:
+                    ops_sap = [SIN_VINCULO] + libres["_etq"].tolist()
+                    mapa_sap = dict(zip(libres["_etq"], libres["slp_code"].astype(int)))
+                    sel_sap = st.selectbox("Ejecutivo comercial en SAP *", ops_sap, index=0,
+                                           key="new_slp_sel", on_change=_autocompletar_desde_sap)
+                    if sel_sap == SIN_VINCULO:
+                        sin_ventas = st.checkbox("Confirmo que aún no tiene ventas en SAP",
+                                                 key="new_sin_ventas")
+                        st.info("Sin vínculo SAP el colaborador existe, pero **no recibirá bono** "
+                                "hasta vincularlo en Editar / Movimientos.")
+                    else:
+                        slp_sel = int(mapa_sap[sel_sap])
+                        st.success(f"Vínculo SAP: **SlpCode {slp_sel}**. "
+                                   "El nombre se autocompletó; solo falta la cédula.")
+
+        # 3) Identidad de RRHH (la cédula NO viene de SAP: la digita Talento Humano).
+        c1, c2, c3 = st.columns(3)
+        ced = c1.text_input("Cédula *", key="new_ced")
+        nom = c2.text_input("Nombre completo *", key="new_nom")
+        f_ing = c3.date_input("Fecha de ingreso *", value=None, key="new_fing")
+
         p_ini = p_fin = None
         if prb == "SI":
             c1, c2 = st.columns(2)
             p_ini = c1.date_input("Inicio periodo de prueba", value=f_ing, key="new_pi")
             p_fin = c2.date_input("Fin periodo de prueba",
                                   value=(f_ing + timedelta(days=60)) if f_ing else None, key="new_pf")
+
         with st.form("form_alta_submit"):
             if st.form_submit_button("Crear colaborador", type="primary"):
                 errs = []
@@ -289,6 +394,8 @@ with tab_new:
                 if f_ing is None: errs.append("La fecha de ingreso es obligatoria.")
                 if alm is None: errs.append("Seleccione almacén.")
                 if car is None: errs.append("Seleccione cargo.")
+                if alm and alm[0] == "EJECOM" and slp_sel is None and not sin_ventas:
+                    errs.append("Seleccione el ejecutivo de SAP o marque 'aún no tiene ventas en SAP'.")
                 if prb == "SI":
                     if p_ini is None or p_fin is None:
                         errs.append("Periodo de prueba: indique inicio y fin.")
@@ -307,66 +414,27 @@ with tab_new:
                         with conn.session as con:
                             cid = _crear_colaborador(con, {
                                 "ced": ced.strip(), "nom": nom.strip(),
-                                "slp": None, "own": None, "por": None, "ing": f_ing,
+                                "slp": slp_sel, "own": None, "por": None, "ing": f_ing,
                                 "act": True, "alm": alm[0], "car": car,
                                 "pr": prb == "SI", "pi": p_ini, "pf": p_fin, "fi": None})
                             _nueva_asignacion(con, cid, alm[0], car, f_ing)
                             con.commit()
                         auditar_rrhh("colaboradores", cid, "CREAR", None,
                                      {"cedula": ced.strip(), "nombre": nom.strip(),
-                                      "almacen": alm[0], "cargo": car})
-                        st.success(f"Colaborador {nom} creado (activo).")
+                                      "almacen": alm[0], "cargo": car, "slp_code": slp_sel})
+                        catalogo_ejecutivos_sap.clear()
+                        mapa_ejecom_vinculos.clear()
+                        for k in ("new_ced", "new_nom", "new_slp_sel", "_cat_ejecom"):
+                            st.session_state.pop(k, None)
+                        st.success(f"Colaborador {nom} creado (activo)"
+                                   + (f" y vinculado al SlpCode {slp_sel}." if slp_sel else "."))
                         st.rerun()
                     except Exception as e:
-                        st.error(f"{e}")
-    else:
-        st.download_button("Descargar plantilla (.xlsx)", construir_plantilla(),
-                           file_name="plantilla_colaboradores_th.xlsx",
-                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-        upl = st.file_uploader("Subir Excel diligenciado", type=["xlsx"])
-        if upl:
-            dfx = pd.read_excel(upl, sheet_name="colaboradores")
-            dfx.columns = [str(c).strip().lower() for c in dfx.columns]
-            errs, ok = [], 0
-            with conn.session as con:
-                try:
-                    for i, r in dfx.iterrows():
-                        ced = str(r.get("cedula", "")).strip()
-                        nom = str(r.get("nombre", "")).strip()
-                        if not ced or not nom or str(ced).lower() == "nan":
-                            continue
-                        if not _cedula_ok(ced):
-                            errs.append(f"Fila {i+2}: cédula inválida."); continue
-                        if _existe(con, ced):
-                            errs.append(f"Fila {i+2}: la cédula {ced} ya existe."); continue
-                        alm_c = ALM_NORM.get(str(r.get("almacen", "")).strip())
-                        car_v = str(r.get("cargo", "")).strip()
-                        if not alm_c or car_v not in CARGOS:
-                            errs.append(f"Fila {i+2}: almacén/cargo inválido."); continue
-                        f_ing = _pdate(r.get("fecha_ingreso"))
-                        if f_ing is None:
-                            errs.append(f"Fila {i+2}: fecha_ingreso inválida."); continue
-                        pr = str(r.get("en_periodo_prueba", "NO")).strip().upper() == "SI"
-                        pi, pf = _pdate(r.get("prueba_inicio")), _pdate(r.get("prueba_fin"))
-                        if pr and (pi is None or pf is None or pf <= pi or pi < f_ing):
-                            errs.append(f"Fila {i+2}: fechas de prueba inválidas."); continue
-                        cid = _crear_colaborador(con, {
-                            "ced": ced, "nom": nom, "slp": None, "own": None, "por": None,
-                            "ing": f_ing, "act": True, "alm": alm_c, "car": car_v,
-                            "pr": pr, "pi": pi, "pf": pf, "fi": None})
-                        _nueva_asignacion(con, cid, alm_c, car_v, f_ing)
-                        ok += 1
-                    if errs:
-                        con.rollback()
-                        st.error("No se importó nada. Corrige:\n" + "\n".join(errs))
-                    else:
-                        con.commit()
-                        auditar_rrhh("colaboradores", "bulk", "IMPORT", None, {"filas": ok})
-                        st.success(f"{ok} filas importadas.")
-                        st.rerun()
-                except Exception as e:
-                    con.rollback()
-                    st.error(f"{e}")
+                        if "uq_colaboradores_slp_code" in str(e):
+                            st.error("Ese ejecutivo de SAP ya está vinculado a otro colaborador. "
+                                     "Recarga la página para ver el catálogo actualizado.")
+                        else:
+                            st.error(f"{e}")
 
 # ------------------------------------------------------------
 # EDITAR / MOVIMIENTOS
@@ -395,6 +463,48 @@ with tab_edit:
             m2.metric("Cargo", est["cargo"] or "—")
             m3.metric("Estado", "ACTIVO" if est["activo"] else "INACTIVO")
             m4.metric("Prueba", "SÍ" if est["en_prueba"] else "NO")
+
+            with st.expander("Vínculo con SAP (ejecutivos comerciales)"):
+                _usr = st.session_state.get("usuario_actual", "desconocido")
+                _rol = st.session_state.get("rol_actual")
+                _nom = st.session_state.get("nombre_completo", _usr)
+                _slp = est.get("slp_code")
+                if _slp is not None and pd.notna(_slp):
+                    st.success(f"Vinculado al **SlpCode {int(float(_slp))}** de SAP. "
+                               "Con esto recibe su Valor Bono individual y se le aplican "
+                               "inventarios, novedades RRHH y administrativas.")
+                    if st.button("Desvincular de SAP", key=f"btn_desv_{cid}"):
+                        try:
+                            desvincular_ejecom(cid, usuario=_usr, rol=_rol, nombre_usuario=_nom)
+                            st.success("Vínculo retirado. El colaborador y su cédula no se modificaron.")
+                            st.rerun()
+                        except Exception as e:
+                            st.error(f"{e}")
+                else:
+                    if est["almacen"] != "EJECOM":
+                        st.caption(f"Este colaborador está en **{est['almacen'] or 'sin almacén'}**. "
+                                   "El vínculo SAP aplica a los ejecutivos comerciales (EJECOM).")
+                    cat = catalogo_ejecutivos_sap()
+                    if cat.empty:
+                        st.warning("No hay ejecutivos detectados en SAP (EJECOM). Sincroniza SAP primero.")
+                    else:
+                        libres = cat[~cat["vinculado"]].copy()
+                        if libres.empty:
+                            st.info("Todos los ejecutivos de SAP ya están vinculados.")
+                        else:
+                            libres["_etq"] = libres.apply(_etq_sap, axis=1)
+                            mapa_v = dict(zip(libres["_etq"], libres["slp_code"].astype(int)))
+                            sel_v = st.selectbox("Ejecutivo en SAP", [SIN_VINCULO] + libres["_etq"].tolist(),
+                                                 index=0, key=f"sel_vinc_{cid}")
+                            if sel_v != SIN_VINCULO and st.button("Vincular", type="primary",
+                                                                  key=f"btn_vinc_{cid}"):
+                                try:
+                                    slp = vincular_ejecom(cid, int(mapa_v[sel_v]),
+                                                          usuario=_usr, rol=_rol, nombre_usuario=_nom)
+                                    st.success(f"Vinculado al SlpCode {slp}.")
+                                    st.rerun()
+                                except Exception as e:
+                                    st.error(f"{e}")
 
             with st.expander("Datos básicos (corrige errores de carga)"):
                 with st.form("form_basic"):

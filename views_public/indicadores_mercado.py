@@ -6,7 +6,8 @@ MODO TV (por defecto, para el televisor: sin mouse, sin controles, rota solo con
   Opcionales por URL (nadie los toca en la TV):
     &paso=12          segundos por lámina del carrusel (6..60)
     &theme=light      tema claro (por defecto oscuro)
-    &moneda=USD|COP   fuerza una moneda en el carrusel (por defecto alterna USD/COP)
+    &moneda=USD|COP   fuerza una moneda en tarjetas, tablas y carrusel
+                      (por defecto tarjetas en USD y carrusel alterna USD/COP)
     &reload=60        minutos entre recargas completas de página (0 = nunca)
     &pvciva=1         PVC con IVA chino incluido (por defecto SIN IVA 13 %, comparable
                       con referencias internacionales)
@@ -17,8 +18,7 @@ MODO ANÁLISIS (escritorio, con pestañas y controles)
 
 INSUMOS VALIDADOS (materia prima → contrato → unidad de bolsa)
   Tubería EMT (conduit metálico)  → Acero HRC  HRC=F  NYMEX/CRU   USD por tonelada CORTA (907,18 kg)
-                                    El EMT se conforma en frío y se solda ERW a partir de
-                                    bobina laminada en caliente (Wheatland / Western Tube).
+                                    Referencia US Midwest (puede incluir prima por aranceles Sec. 232).
   Tubería PVC (conduit plástico)  → Resina PVC V0     DCE Dalian  CNY por tonelada MÉTRICA
                                     Grado tubería = PVC suspensión SG-5/K-67. Los futuros de
                                     Dalian cotizan con IVA (13 %) incluido: por defecto se
@@ -43,6 +43,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 from html import escape
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -67,6 +68,7 @@ except Exception:
 # ============================================================
 LB_KG, ST_KG = 0.45359237, 907.18474
 IVA_CN = 1.13                       # los futuros de Dalian cotizan con IVA 13 % incluido
+HIST_DESDE = 915148800              # 1999-01-01 00:00:00 UTC (alineado con TRM)
 BOGOTA = timezone(timedelta(hours=-5))
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
@@ -74,17 +76,17 @@ UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.3
 # kg_u = kilos por unidad de bolsa · u = nombre de esa unidad · nat = moneda nativa
 MAT = {
     "Cobre":      dict(src="yahoo", ticker="HG=F",  kg_u=LB_KG,   u="lb",      nat="USD",
-                       bolsa="COMEX HG",    uso="Conductor eléctrico",
-                       fred="PCOPPUSDM",    inv="Copper Futures (HG)"),
+                       bolsa="COMEX HG",        uso="Conductor eléctrico",
+                       fred="PCOPPUSDM",        inv="Copper Futures (HG)"),
     "Aluminio":   dict(src="yahoo", ticker="ALI=F", kg_u=1000.0,  u="t",       nat="USD",
-                       bolsa="COMEX ALI",   uso="Conductor / perfiles",
-                       fred="PALUMUSDM",    inv="Aluminum Futures (COMEX: ALI)"),
+                       bolsa="COMEX ALI",       uso="Conductor / perfiles",
+                       fred="PALUMUSDM",        inv="Aluminum Futures (COMEX: ALI)"),
     "Acero HRC":  dict(src="yahoo", ticker="HRC=F", kg_u=ST_KG,   u="t corta", nat="USD",
                        bolsa="NYMEX HRC (CRU)", uso="Insumo tubería EMT",
-                       fred=None,           inv="US Midwest Domestic HRC Steel (CRU) Futures"),
+                       fred=None,               inv="US Midwest Domestic HRC Steel (CRU) Futures"),
     "Resina PVC": dict(src="sina",  ticker="V0",    kg_u=1000.0,  u="t",       nat="CNY",
-                       bolsa="DCE PVC (V0)", uso="Insumo tubería PVC",
-                       fred=None,           inv="Polyvinyl Chloride Futures (DPVc1)"),
+                       bolsa="DCE PVC (V0)",    uso="Insumo tubería PVC",
+                       fred=None,               inv="Polyvinyl Chloride Futures (DPVc1)"),
 }
 TRM = "Dólar TRM"
 SERIES = list(MAT) + [TRM]
@@ -199,29 +201,53 @@ def _respaldo() -> dict:
     return {"datos": {}, "fallo": {}}
 
 
+def _parse_yahoo_fechas(ts: list, meta: dict) -> pd.Series:
+    """Convierte timestamps Unix a fecha calendario de la bolsa respetando horario de verano (DST)."""
+    tz_name = (meta or {}).get("exchangeTimezoneName")
+    if tz_name:
+        try:
+            ZoneInfo(tz_name)
+            s = pd.to_datetime(pd.Series(ts, dtype="int64"), unit="s", utc=True)
+            return s.dt.tz_convert(tz_name).dt.tz_localize(None).dt.normalize()
+        except Exception:
+            pass
+    off = int((meta or {}).get("gmtoffset") or 0)
+    return pd.to_datetime(pd.Series(ts, dtype="int64") + off, unit="s").dt.normalize()
+
+
 @st.cache_data(ttl=300, show_spinner=False)
 def _yahoo(ticker: str) -> pd.DataFrame:
     err = None
-    for host in ("query1", "query2"):
-        try:
-            r = requests.get(f"https://{host}.finance.yahoo.com/v8/finance/chart/{ticker}",
-                             params={"range": "max", "interval": "1d"}, headers=UA, timeout=25)
-            r.raise_for_status()
-            res = r.json()["chart"]["result"][0]
-            ts = res.get("timestamp") or []
-            cl = res["indicators"]["quote"][0].get("close") or []
-            off = int((res.get("meta") or {}).get("gmtoffset") or 0)   # fecha en la zona de la bolsa
-            if not ts or len(ts) != len(cl):
-                raise ValueError("serie vacía")
-            f = pd.to_datetime(pd.Series(ts, dtype="int64") + off, unit="s").dt.normalize()
-            df = pd.DataFrame({"fecha": f.astype("datetime64[ns]"),
-                               "nat": pd.to_numeric(pd.Series(cl), errors="coerce")})
-            df = df.dropna().drop_duplicates("fecha", keep="last").sort_values("fecha").reset_index(drop=True)
-            if df.empty:
-                raise ValueError("sin cierres")
-            return df
-        except Exception as e:
-            err = e
+    ahora = int(time.time()) + 86400
+    intentos = (
+        {"period1": HIST_DESDE, "period2": ahora, "interval": "1d"},
+        {"range": "10y", "interval": "1d"},
+    )
+    for params in intentos:
+        for host in ("query1", "query2"):
+            try:
+                r = requests.get(f"https://{host}.finance.yahoo.com/v8/finance/chart/{ticker}",
+                                 params=params, headers=UA, timeout=25)
+                r.raise_for_status()
+                res = r.json()["chart"]["result"][0]
+                meta = res.get("meta") or {}
+                if meta.get("dataGranularity") not in (None, "1d"):
+                    raise ValueError(f"granularidad inesperada: {meta.get('dataGranularity')}")
+                ts = res.get("timestamp") or []
+                cl = res["indicators"]["quote"][0].get("close") or []
+                if not ts or len(ts) != len(cl):
+                    raise ValueError("serie vacía")
+                f = _parse_yahoo_fechas(ts, meta)
+                df = pd.DataFrame({"fecha": f.astype("datetime64[ns]"),
+                                   "nat": pd.to_numeric(pd.Series(cl), errors="coerce")})
+                df = (df[df["nat"] > 0].dropna()
+                      .drop_duplicates("fecha", keep="last")
+                      .sort_values("fecha").reset_index(drop=True))
+                if df.empty:
+                    raise ValueError("sin cierres válidos")
+                return df
+            except Exception as e:
+                err = e
     raise RuntimeError(f"Yahoo {ticker}: {err}")
 
 
@@ -275,9 +301,9 @@ def _trm() -> pd.DataFrame:
     for rid in ("32sa-8pi3", "mcec-87by"):
         try:
             r = requests.get(f"https://www.datos.gov.co/resource/{rid}.json",
-                             params={"$select": "valor,vigenciadesde",
+                             params={"$select": "valor,vigenciadesde,vigenciahasta",
                                      "$where": "vigenciadesde >= '1999-01-01T00:00:00.000'",
-                                     "$order": "vigenciadesde DESC", "$limit": 20000},
+                                     "$order": "vigenciadesde DESC", "$limit": 50000},
                              headers=UA, timeout=40)
             r.raise_for_status()
             raw = pd.DataFrame(r.json())
@@ -285,8 +311,12 @@ def _trm() -> pd.DataFrame:
                 raise ValueError("respuesta vacía")
             raw["fecha"] = (pd.to_datetime(raw["vigenciadesde"], errors="coerce")
                             .dt.normalize().astype("datetime64[ns]"))
+            raw["hasta"] = (pd.to_datetime(raw.get("vigenciahasta"), errors="coerce")
+                            .dt.normalize().astype("datetime64[ns]"))
             raw["trm"] = pd.to_numeric(raw["valor"], errors="coerce")
-            df = (raw[["fecha", "trm"]].dropna().drop_duplicates("fecha")
+            raw = raw[raw["trm"] > 0]
+            df = (raw[["fecha", "hasta", "trm"]].dropna(subset=["fecha", "trm"])
+                  .drop_duplicates("fecha", keep="first")
                   .sort_values("fecha").reset_index(drop=True))
             if df.empty:
                 raise ValueError("sin valores")
@@ -325,12 +355,20 @@ def _con_respaldo(clave: str, fn, *a):
         return (bak["datos"][clave], True) if clave in bak["datos"] else (pd.DataFrame(), False)
 
 
-def _est(df, respaldo, hoy) -> dict:
+def _est(df, respaldo, hoy, es_trm=False, ult_val=None) -> dict:
     if df is None or df.empty:
-        return dict(ok=False, n=0, fecha=None, dias=999, respaldo=False)
-    vig = df["fecha"][df["fecha"] <= hoy]
-    ult = vig.max() if len(vig) else df["fecha"].max()
-    return dict(ok=True, n=len(df), fecha=ult, dias=int((hoy - ult).days), respaldo=respaldo)
+        return dict(ok=False, n=0, fecha=None, dias=999, respaldo=False, ult_val=None)
+    if es_trm:
+        vig = df[df["fecha"] <= hoy]
+        fila = vig.iloc[-1] if len(vig) else df.iloc[-1]
+        ult = fila["fecha"]
+        hasta = fila["hasta"] if "hasta" in fila and pd.notna(fila["hasta"]) else ult
+        dias = 0 if (ult <= hoy <= hasta) else max(0, int((hoy - ult).days))
+        n = int(len(vig)) if len(vig) else len(df)
+        return dict(ok=True, n=n, fecha=ult, dias=dias, respaldo=respaldo, ult_val=float(fila["trm"]))
+    ult = df["fecha"].max()
+    dias = max(0, int((hoy - ult).days))
+    return dict(ok=True, n=len(df), fecha=ult, dias=dias, respaldo=respaldo, ult_val=ult_val)
 
 
 def _url_pvc() -> str:
@@ -345,14 +383,15 @@ def _url_pvc() -> str:
 
 @st.cache_data(ttl=300, show_spinner=False)
 def panel(sin_iva_pvc: bool):
-    """series[nombre] = DataFrame(fecha, nat, usd, trm, cop) POR UNIDAD DE BOLSA.
-    usd = nat (o nat/USDCNY, sin IVA si aplica); cop = usd × TRM de ESA misma fecha."""
+    """series[nombre] = DataFrame(fecha, nat, usd, trm, cop, mon) POR UNIDAD DE BOLSA.
+    usd = nat (o nat/USDCNY, sin IVA si aplica); cop = usd × TRM vigente de ESA misma fecha."""
     hoy = hoy_bogota()
     trm, trm_r = _con_respaldo("trm", _trm)
-    estado = {TRM: _est(trm, trm_r, hoy)}
-    t_ok = trm[trm["fecha"] <= hoy].sort_values("fecha") if not trm.empty else trm   # jamás vigencias futuras
+    estado = {TRM: _est(trm, trm_r, hoy, es_trm=True)}
+    t_ok = trm[trm["fecha"] <= hoy][["fecha", "trm"]].sort_values("fecha") if not trm.empty else trm
     fx, fx_r = _con_respaldo("CNY=X", _yahoo, "CNY=X")
-    estado["USD/CNY"] = _est(fx, fx_r, hoy)
+    fx_ult = float(fx["nat"].iloc[-1]) if not fx.empty else None
+    estado["USD/CNY"] = _est(fx, fx_r, hoy, ult_val=fx_ult)
 
     series = {}
     for nom, cfg in MAT.items():
@@ -366,13 +405,13 @@ def panel(sin_iva_pvc: bool):
         else:
             raw, resp = _con_respaldo(cfg["ticker"], _yahoo, cfg["ticker"])
             mon = cfg["nat"]
-        estado[nom] = _est(raw, resp, hoy)
         if raw.empty:
+            estado[nom] = _est(raw, resp, hoy)
             continue
         d = raw.sort_values("fecha").copy()
         if mon == "CNY":
             if fx.empty:
-                estado[nom] = dict(estado[nom], ok=False)
+                estado[nom] = dict(_est(raw, resp, hoy), ok=False)
                 continue
             d = pd.merge_asof(d, fx.rename(columns={"nat": "fx"}).sort_values("fecha"),
                               on="fecha", direction="backward")
@@ -380,13 +419,18 @@ def panel(sin_iva_pvc: bool):
             d = d.dropna(subset=["usd"]).drop(columns="fx")
         else:
             d["usd"] = d["nat"]
+        if d.empty:
+            estado[nom] = dict(_est(raw, resp, hoy), ok=False)
+            continue
         if not t_ok.empty:
             d = pd.merge_asof(d.sort_values("fecha"), t_ok, on="fecha", direction="backward")
             d["cop"] = d["usd"] * d["trm"]
         else:
             d["trm"], d["cop"] = np.nan, np.nan
         d["mon"] = mon
-        series[nom] = d.reset_index(drop=True)
+        d = d.reset_index(drop=True)
+        series[nom] = d
+        estado[nom] = _est(d, resp, hoy)
     return series, trm, estado, hoy
 
 
@@ -415,7 +459,7 @@ def var_pct(s: pd.Series, dias: int):
     if len(s) < 2:
         return None
     prev = s[s.index <= s.index[-1] - pd.Timedelta(days=dias)]
-    return (s.iloc[-1] / prev.iloc[-1] - 1) * 100 if len(prev) else None
+    return (float(s.iloc[-1]) / float(prev.iloc[-1]) - 1) * 100 if (len(prev) and prev.iloc[-1]) else None
 
 
 def kpis(s: pd.Series) -> dict:
@@ -428,7 +472,7 @@ def kpis(s: pd.Series) -> dict:
     for k, d in (("7d", 7), ("30d", 30), ("90d", 90), ("12m", 365)):
         out[k] = var_pct(s, d)
     y = s[s.index < pd.Timestamp(s.index[-1].year, 1, 1)]
-    out["YTD"] = (ult / float(y.iloc[-1]) - 1) * 100 if len(y) else None
+    out["YTD"] = (ult / float(y.iloc[-1]) - 1) * 100 if (len(y) and y.iloc[-1]) else None
     w = s[s.index >= s.index[-1] - pd.Timedelta(days=365)]
     lo, hi = float(w.min()), float(w.max())
     out.update(lo=lo, hi=hi, pos=(ult - lo) / (hi - lo) if hi > lo else .5)
@@ -440,7 +484,7 @@ def ventana(s: pd.Series, dias) -> pd.Series:
 
 
 def base100(df: pd.DataFrame, cols=None) -> pd.DataFrame:
-    """Rebase robusto: primera fecha COMÚN, series sin datos descartadas."""
+    """Rebase robusto: primera fecha COMÚN tras alinear cierres, series sin datos descartadas."""
     if df is None or df.empty:
         return pd.DataFrame()
     presentes = [c for c in (cols or df.columns) if c in df.columns]
@@ -554,7 +598,7 @@ def _ejes(L, T, pw, ph, tk, ymin, ymax, fy, t0, t1, H, span, cero=False):
 def svg_comparar(b, P):
     if b.empty:
         return '<div class="vacio">Sin fechas comunes suficientes.</div>'
-    W, H, L, R, T, B = 1000, 560, 82, 230, 18, 44
+    W, H, L, R, T, B = 1000, 560, 86, 230, 18, 44
     pw, ph = W - L - R, H - T - B
     pct = b - 100.0
     t0, t1 = pct.index[0], pct.index[-1]
@@ -576,7 +620,12 @@ def svg_comparar(b, P):
         ends.append((c, col, float(xs[-1]), float(ys[-1]), float(s.iloc[-1])))
     for (c, col, xe, ye, v), yl in zip(ends, _repartir([e[3] for e in ends], 66, T + 26, T + ph - 10)):
         xl = L + pw + 30
-        fl, fc = ("\u25b2", P["up"]) if v > 0 else ("\u25bc", P["down"])
+        if abs(v) < 0.05:
+            fl, fc = "•", P["mut"]
+        elif v > 0:
+            fl, fc = "\u25b2", P["up"]
+        else:
+            fl, fc = "\u25bc", P["down"]
         out.append(f'<polyline points="{xe:.1f},{ye:.1f} {xl-10},{yl-9:.1f}" class="cn"/>'
                    f'<circle cx="{xe:.1f}" cy="{ye:.1f}" r="6.5" fill="{col}" stroke="{P["bg"]}" stroke-width="2.5"/>'
                    f'<text x="{xl}" y="{yl-12:.1f}" class="eln" fill="{col}">{escape(c)}</text>'
@@ -589,7 +638,7 @@ def svg_serie(s, nom, cur, unidad, color, P, uid, s_cop=None):
     s = s.dropna()
     if len(s) < 3:
         return '<div class="vacio">Sin datos suficientes.</div>'
-    W, H, L, R, T, B = 1000, 560, 104, 190, 18, 44
+    W, H, L, R, T, B = 1000, 560, 120, 204, 18, 44
     pw, ph = W - L - R, H - T - B
     t0, t1 = s.index[0], s.index[-1]
     span = max((t1 - t0).days, 1)
@@ -622,8 +671,10 @@ def svg_serie(s, nom, cur, unidad, color, P, uid, s_cop=None):
     def marca(idx, val, etq, arriba):
         x, y = float(X([idx])[0]), float(Y([val])[0])
         anc = "end" if x > L + pw * .7 else ("start" if x < L + pw * .3 else "middle")
+        dy = -14 if arriba else 26
+        yt = max(T + 18, min(T + ph - 6, y + dy))
         return (f'<circle cx="{x:.1f}" cy="{y:.1f}" r="5.5" fill="{P["bg"]}" stroke="{color}" stroke-width="2.8"/>'
-                f'<text x="{x:.1f}" y="{y+(-15 if arriba else 29):.1f}" text-anchor="{anc}" class="mk">'
+                f'<text x="{x:.1f}" y="{yt:.1f}" text-anchor="{anc}" class="mk">'
                 f'{etq} {fy(val)} · {f_corta(idx)}</text>')
 
     out.append(marca(s.idxmax(), hi, "Máx", True))
@@ -633,14 +684,14 @@ def svg_serie(s, nom, cur, unidad, color, P, uid, s_cop=None):
     yb = min(max(ye, T + 26), T + ph - 26)
     out.append(f'<circle cx="{xe:.1f}" cy="{ye:.1f}" r="12" fill="{color}" opacity=".22"/>'
                f'<circle cx="{xe:.1f}" cy="{ye:.1f}" r="6.5" fill="{color}"/>'
-               f'<rect x="{xe+16:.1f}" y="{yb-21:.1f}" width="164" height="42" rx="21" fill="{color}"/>'
-               f'<text x="{xe+98:.1f}" y="{yb+9:.1f}" text-anchor="middle" class="bub" fill="{P["on"]}">'
+               f'<rect x="{xe+14:.1f}" y="{yb-21:.1f}" width="176" height="42" rx="21" fill="{color}"/>'
+               f'<text x="{xe+102:.1f}" y="{yb+9:.1f}" text-anchor="middle" class="bub" fill="{P["on"]}">'
                f'{precio(float(s.iloc[-1]), nom, cur, unidad)}</text>')
     if s_cop is not None and len(s_cop):
         yb2 = yb + 50 if yb < T + ph - 80 else yb - 50
-        out.append(f'<rect x="{xe+16:.1f}" y="{yb2-19:.1f}" width="164" height="38" rx="19" fill="none" '
+        out.append(f'<rect x="{xe+14:.1f}" y="{yb2-19:.1f}" width="176" height="38" rx="19" fill="none" '
                    f'stroke="{color}" stroke-width="2"/>'
-                   f'<text x="{xe+98:.1f}" y="{yb2+8:.1f}" text-anchor="middle" class="bub2" fill="{color}">'
+                   f'<text x="{xe+102:.1f}" y="{yb2+8:.1f}" text-anchor="middle" class="bub2" fill="{color}">'
                    f'{precio(float(s_cop.iloc[-1]), nom, "COP", unidad)}</text>')
     return f'<svg viewBox="0 0 {W} {H}" class="hs">{"".join(out)}</svg>'
 
@@ -671,11 +722,9 @@ def _flip_spans(a: str, b: str) -> str:
     return f'<div class="flip"><span class="fa">{a}</span><span class="fb">{b}</span></div>'
 
 
-def flip_html(nom) -> str:
+def flip_html(nom, series, trm, hoy) -> str:
     """Línea que alterna sola: kg ↔ tonelada (USD y COP); TRM ↔ próxima vigencia."""
-    series, trm = st.session_state["_panel"]
     if nom == TRM:
-        hoy = hoy_bogota()
         vig = trm[trm["fecha"] <= hoy]
         if vig.empty:
             return ""
@@ -698,17 +747,17 @@ def flip_html(nom) -> str:
     return _flip_spans(a, b)
 
 
-def card(nom, s, k, P, est, uid):
+def card(nom, s, k, P, est, uid, series, trm, hoy, cur_cards, sin_iva):
     col = P["serie"][nom]
     if nom == TRM:
         big = f'$ {num(k["ult"],2)}'
         seg = "COP por USD · tasa oficial"
         tag = "Superfinanciera"
     else:
-        d = st.session_state["_panel"][0][nom]
-        u = d.iloc[-1]
-        big = f'US$ {num(float(u["usd"]), dec(nom,"USD","bolsa"))}'
-        seg = (f'$ {num(float(u["cop"]),0)}' if pd.notna(u["cop"]) else "sin TRM")
+        u = series[nom].iloc[-1]
+        v_usd = f'US$ {num(float(u["usd"]), dec(nom,"USD","bolsa"))}'
+        v_cop = f'$ {num(float(u["cop"]),0)}' if pd.notna(u["cop"]) else "sin TRM"
+        big, seg = (v_cop, v_usd) if cur_cards == "COP" else (v_usd, v_cop)
         tag = f'{MAT[nom]["bolsa"]} · por {MAT[nom]["u"]}'
     aviso = ""
     if est.get("respaldo"):
@@ -716,18 +765,21 @@ def card(nom, s, k, P, est, uid):
     elif est["dias"] > 3:
         aviso = f'<div class="wr">\u26a0 dato de hace {est["dias"]} días</div>'
     pos = max(0., min(1., k["pos"])) * 100
-    f = (lambda v: f'$ {num(v,2)}') if nom == TRM else (lambda v: f'US$ {num(v, dec(nom,"USD","bolsa"))}')
-    gauge = (f'<div class="gg"><div class="gt">Rango 12 m · hoy en <b>{pos:.0f} %</b></div>'
+    f = (lambda v: f'$ {num(v,2)}') if nom == TRM else (
+        lambda v: precio(v, nom, cur_cards, "bolsa"))
+    et_1d = "hoy" if k["fecha"].date() >= hoy.date() else "últ."
+    mon_et = "COP" if nom == TRM else cur_cards
+    gauge = (f'<div class="gg"><div class="gt">Rango 12 m ({mon_et}) · hoy en <b>{pos:.0f} %</b></div>'
              f'<div class="gr"><i style="left:{pos:.1f}%"></i></div>'
              f'<div class="gl"><span>{f(k["lo"])}</span><span>{f(k["hi"])}</span></div></div>')
     extra = ""
-    if nom == "Resina PVC" and st.session_state.get("_pvc_sin_iva"):
+    if nom == "Resina PVC" and sin_iva and not _url_pvc():
         extra = '<div class="mini">sin IVA chino (13 %)</div>'
     return (f'<div class="card" style="--c:{col}">'
             f'<div class="ch"><span class="cn">{escape(nom)}</span><span class="cu">{escape(tag)}</span></div>'
             f'<div class="cv">{big}</div><div class="cv2">{seg}</div>'
-            f'<div class="cc">{chip(k.get("1d"),"hoy")}{chip(k.get("30d"),"30 d")}</div>'
-            f'{flip_html(nom)}'
+            f'<div class="cc">{chip(k.get("1d"), et_1d)}{chip(k.get("30d"), f"30 d {mon_et}")}</div>'
+            f'{flip_html(nom, series, trm, hoy)}'
             f'{svg_spark(ventana(s,365), col, uid)}{gauge}{extra}{aviso}</div>')
 
 
@@ -743,7 +795,8 @@ def slide_html(i, foco, cur, unidad, rango, su, su_cop, P):
         b = base100(unir(su, dias))
         cuerpo = svg_comparar(b, P)
         tit = "¿Cuál subió más?"
-        sub = (f"variación % en {cur} desde {b.index[0]:%d/%m/%Y} · {rango}" if not b.empty else "")
+        nota = "USD (y Dólar TRM en COP/USD)" if cur == "USD" else "COP"
+        sub = (f"variación % en {nota} desde {b.index[0]:%d/%m/%Y} · {rango}" if not b.empty else "")
     else:
         s = ventana(su.get(foco, pd.Series(dtype=float)), dias)
         sc = ventana(su_cop.get(foco, pd.Series(dtype=float)), dias) if (cur == "USD" and foco != TRM) else None
@@ -755,27 +808,27 @@ def slide_html(i, foco, cur, unidad, rango, su, su_cop, P):
             f'<span class="ps">{escape(sub)}</span></div></div>{cuerpo}</div>')
 
 
-def side_html(series, ks, P):
-    v_trm = ks.get(TRM, {}).get("30d")
+def side_html(series, ks, P, cur_cards):
     tot = []
     for nom in MAT:
         if nom in series:
             d = series[nom].set_index("fecha")
-            tot.append((nom, var_pct(d["usd"], 30), var_pct(d["cop"], 30)))
-    tope = max([abs(t[2]) for t in tot if t[2] is not None] + [5.0])
+            # Misma ventana temporal para USD, TRM y COP: (1+vm)*(1+vd)-1 == vt exactamente
+            tot.append((nom, var_pct(d["usd"], 30), var_pct(d["trm"], 30), var_pct(d["cop"], 30)))
+    tope = max([abs(t[3]) for t in tot if t[3] is not None] + [5.0])
     filas = []
-    for nom, vm, vt in tot:
+    for nom, vm, vd, vt in tot:
         if vt is None:
             continue
         w = min(abs(vt) / tope, 1.) * 50
         col = P["up"] if vt > 0 else P["down"]
         pos = f"left:50%;width:{w:.1f}%" if vt > 0 else f"left:{50-w:.1f}%;width:{w:.1f}%"
         filas.append(f'<div class="ef"><span class="n" style="--c:{P["serie"][nom]}">{escape(nom)}</span>'
-                     f'{chip(vm)}{chip(v_trm)}{chip(vt)}'
+                     f'{chip(vm)}{chip(vd)}{chip(vt)}'
                      f'<span class="dv"><i style="{pos};background:{col}"></i><u></u></span></div>')
     efecto = ('<div class="pn side-a"><div class="ph"><div class="pt">¿Material o dólar?'
               '<span class="ps">qué movió el costo en COP · 30 días</span></div></div>'
-              '<div class="ef eh"><span></span><span>Precio USD</span><span>Dólar</span>'
+              '<div class="ef eh"><span></span><span>Precio USD</span><span>Dólar (TRM)</span>'
               '<span>Total COP</span><span></span></div>' + "".join(filas) + '</div>')
     rows = []
     for nom in SERIES:
@@ -783,8 +836,9 @@ def side_html(series, ks, P):
         if k:
             rows.append(f'<tr><td><span class="n" style="--c:{P["serie"][nom]}">{escape(nom)}</span></td>'
                         + "".join(heat(k.get(c), P) for c in ("7d", "30d", "90d", "YTD", "12m")) + "</tr>")
-    tabla = ('<div class="pn side-b"><div class="ph"><div class="pt">Variaciones'
-             '<span class="ps">% frente a cada fecha</span></div></div>'
+    sub_v = f"% en {cur_cards} (TRM en COP)" if cur_cards == "USD" else "% en COP"
+    tabla = (f'<div class="pn side-b"><div class="ph"><div class="pt">Variaciones'
+             f'<span class="ps">{sub_v}</span></div></div>'
              '<table class="tb"><thead><tr><th></th><th>7 d</th><th>30 d</th><th>90 d</th>'
              '<th>Año</th><th>12 m</th></tr></thead><tbody>' + "".join(rows) + '</tbody></table></div>')
     return f'<div class="side">{efecto}{tabla}</div>'
@@ -811,28 +865,30 @@ def header_html(estado, P):
             f'<div class="fus">{"".join(chips)}</div></div></div>')
 
 
-def tablero_html(series, trm, estado, hoy, ks, playlist, unidad, P, paso):
+def tablero_html(series, trm, estado, hoy, ks, playlist, unidad, P, cur_cards, sin_iva):
     cards = []
     for i, nom in enumerate(SERIES):
         k = ks.get(nom)
-        cards.append(card(nom, ks[nom + "_s"], k, P, estado[nom], f"c{i}") if k else card_vacia(nom, P))
+        cards.append(card(nom, ks[nom + "_s"], k, P, estado[nom], f"c{i}",
+                          series, trm, hoy, cur_cards, sin_iva) if k else card_vacia(nom, P))
     slides, dots = [], []
+    su_usd = vistas(series, trm, hoy, "USD", unidad)
+    su_cop = vistas(series, trm, hoy, "COP", unidad)
     for i, (foco, cur, rango) in enumerate(playlist):
-        su = vistas(series, trm, hoy, cur, unidad)
-        sc = vistas(series, trm, hoy, "COP", unidad)
-        slides.append(slide_html(i, foco, cur, unidad, rango, su, sc, P))
+        su = su_usd if cur == "USD" else su_cop
+        slides.append(slide_html(i, foco, cur, unidad, rango, su, su_cop, P))
         dots.append(f'<i class="dot" style="--i:{i}"></i>')
     carr = (f'<div class="pn hero"><div class="carousel">{"".join(slides)}</div>'
             f'<div class="pie"><div class="dots">{"".join(dots)}</div>'
             f'<div class="prog"><i></i></div></div></div>')
-    pie = ('<div class="ft">Futuros con retraso · COMEX · NYMEX (CRU) · Dalian · TRM oficial Superfinanciera. '
-           'HRC = insumo del conduit EMT · PVC Dalian = insumo del conduit PVC, '
-           'mostrado sin IVA chino (13 %) para comparar con referencias internacionales. '
+    pvc_txt = "mostrado sin IVA chino (13 %) para comparar con referencias internacionales. " if sin_iva else "mostrado con IVA chino (13 %) incluido. "
+    pie = ('<div class="ft">Futuros con retraso · COMEX · NYMEX (CRU US Midwest) · Dalian · TRM oficial Superfinanciera. '
+           f'HRC = insumo del conduit EMT · PVC Dalian = insumo del conduit PVC, {pvc_txt}'
            'COP = USD × TRM del mismo día. Rojo = el costo sube · verde = baja. '
            'Referencia para tendencia y negociación, no tarifa de compra.</div>')
     return ('<div class="wrap"><div class="bd">' + header_html(estado, P)
             + '<div class="cards">' + "".join(cards) + '</div>'
-            + carr + side_html(series, ks, P) + pie + '</div></div>')
+            + carr + side_html(series, ks, P, cur_cards) + pie + '</div></div>')
 
 
 # ============================================================
@@ -980,7 +1036,7 @@ background:var(--txt);transform:translateX(-50%);box-shadow:0 0 0 calc(var(--u)*
 .side-a{flex:0 0 auto} .side-b{flex:1}
 .n{font-weight:700;font-size:calc(var(--u)*.95);display:inline-flex;align-items:center;gap:calc(var(--u)*.4);white-space:nowrap}
 .n::before{content:"";width:calc(var(--u)*.32);height:calc(var(--u)*.95);border-radius:2px;background:var(--c)}
-.ef{display:grid;grid-template-columns:1.35fr .95fr .8fr .95fr 1fr;gap:calc(var(--u)*.4);align-items:center;
+.ef{display:grid;grid-template-columns:1.35fr .95fr .85fr .95fr 1fr;gap:calc(var(--u)*.4);align-items:center;
 padding:calc(var(--u)*.2) 0;border-top:1px solid var(--line)}
 .ef.eh{border-top:0;font-size:calc(var(--u)*.78);color:var(--mut);font-weight:600;padding-top:0}
 .ef .chip{justify-self:start}
@@ -1084,16 +1140,24 @@ def tarjetas_stat(items, color) -> str:
 
 
 def pestana_historico(series, trm, hoy, moneda, unidad, P):
-    c1, c2 = st.columns([2.2, 2.2])
+    c1, c2, c3 = st.columns([2.2, 1.5, 1.5])
     with c1:
         nom = st.radio("Serie", SERIES, horizontal=True, key="h_serie")
     with c2:
+        per = st.radio("Periodo", ["1A", "2A", "5A", "Todo"], horizontal=True, index=1, key="h_per")
+    with c3:
         mm = st.radio("Media móvil", ["Sin media", "30 d", "90 d", "200 d"], horizontal=True, key="h_mm")
+    dias_per = None if per == "Todo" else RANGOS[per]
     curs = ["COP"] if nom == TRM else (["USD", "COP"] if moneda == "Ambos" else [moneda])
-    full = {c: vistas(series, trm, hoy, c, unidad).get(nom) for c in curs}
-    if any(v is None or len(v) < 3 for v in full.values()):
+    raw_views = {c: vistas(series, trm, hoy, c, unidad).get(nom) for c in curs}
+    valid_curs = [c for c in curs if raw_views.get(c) is not None and len(raw_views[c]) >= 3]
+    if not valid_curs:
         st.info("Esta fuente no está disponible en este momento.")
         return
+    if len(valid_curs) < len(curs):
+        st.warning("La TRM no está disponible ahora: se muestra únicamente en USD.")
+    curs = valid_curs
+    full = {c: ventana(raw_views[c], dias_per) for c in curs}
     s = full[curs[0]]
     if len(s) < 3:
         st.info("Muy pocos datos: amplía el periodo.")
@@ -1110,7 +1174,7 @@ def pestana_historico(series, trm, hoy, moneda, unidad, P):
                       ("Mínimo", f_full(float(s.min())), f"{s.idxmin():%d/%m/%Y}"),
                       ("Máximo", f_full(float(s.max())), f"{s.idxmax():%d/%m/%Y}"),
                       ("Promedio", f_full(float(s.mean())), f"{len(s):,} datos".replace(",", ".")),
-                      ("Volatilidad anual", num(vol, 1) + " %", "variación típica de un año")], col))
+                      ("Volatilidad anual", num(vol, 1) + " %", "variación anualizada (252 d)")], col))
     if _PLT:
         n = len(curs)
         fig = make_subplots(rows=n, cols=1, shared_xaxes=True, vertical_spacing=0.07,
@@ -1128,10 +1192,11 @@ def pestana_historico(series, trm, hoy, moneda, unidad, P):
                                      hovertemplate=f"%{{y:,.{d}f}}<extra>{etiqueta(nom, cur, unidad)}</extra>"), row=i, col=1)
             if mm != "Sin media":
                 dd = int(mm.split()[0])
-                ma = sv.rolling(dd).mean().dropna()
-                fig.add_trace(go.Scatter(x=ma.index, y=ma.values, name=f"Media {dd} d", mode="lines",
-                                         showlegend=(i == 1), line=dict(color=P["txt"], width=1.8, dash="dot"),
-                                         hovertemplate=f"%{{y:,.{d}f}}<extra>Media {dd} d</extra>"), row=i, col=1)
+                ma = raw_views[cur].rolling(dd).mean().reindex(sv.index).dropna()
+                if len(ma):
+                    fig.add_trace(go.Scatter(x=ma.index, y=ma.values, name=f"Media {dd} d", mode="lines",
+                                             showlegend=(i == 1), line=dict(color=P["txt"], width=1.8, dash="dot"),
+                                             hovertemplate=f"%{{y:,.{d}f}}<extra>Media {dd} d</extra>"), row=i, col=1)
             fig.add_trace(go.Scatter(x=[sv.idxmax(), sv.idxmin()], y=[hi, lo], mode="markers", showlegend=False,
                                      marker=dict(size=10, color=P["bg"], line=dict(color=col, width=2.5)),
                                      hoverinfo="skip"), row=i, col=1)
@@ -1139,14 +1204,14 @@ def pestana_historico(series, trm, hoy, moneda, unidad, P):
                              tickformat=f",.{0 if (cur=='COP' or unidad=='t' or nom==TRM) else 2}f",
                              title_text=etiqueta(nom, cur, unidad),
                              title_font=dict(size=12, color=P["mut"]), row=i, col=1)
-        estilo_fig(fig, P, 560 if n == 2 else 480, f"{nom} · histórico completo")
+        estilo_fig(fig, P, 560 if n == 2 else 480, f"{nom} · {per}")
         if n == 1:
             fig.update_xaxes(rangeslider=dict(visible=True, thickness=0.07, bgcolor=P["panel2"],
                                               bordercolor=P["line"]))
         mostrar(fig, "g_hist")
     else:
         st.line_chart(s)
-    st.caption("En «Ambos» ves USD y COP juntos; la diferencia entre curvas es el efecto del dólar.")
+    st.caption("En «Ambos» ves USD y COP juntos; la diferencia entre curvas refleja el efecto del dólar.")
     if nom == TRM:
         vista = trm[trm["fecha"] <= hoy][["fecha", "trm"]].rename(columns={"trm": "TRM"})
         dmap = {"TRM": 2}
@@ -1161,7 +1226,7 @@ def pestana_historico(series, trm, hoy, moneda, unidad, P):
     filas = [[r["fecha"].strftime("%d/%m/%Y")] + [num(r[c], dmap[c]) for c in hd[1:]]
              for _, r in vista.tail(15).sort_values("fecha", ascending=False).iterrows()]
     md('<div style="margin-top:.4rem"></div>' + tabla_html(["Fecha"] + hd[1:], filas))
-    st.download_button("Descargar CSV", vista.to_csv(index=False).encode("utf-8-sig"),
+    st.download_button("Descargar CSV completo", vista.to_csv(index=False).encode("utf-8-sig"),
                        file_name=f"{nom.lower().replace(' ', '_')}.csv", mime="text/csv")
 
 
@@ -1172,36 +1237,44 @@ def pestana_comparar(series, trm, hoy, cur, unidad, P):
     if b.empty or len(b) < 3:
         st.info("No hay fechas comunes suficientes: elige un periodo más largo.")
         return
+    nota = "USD (y Dólar TRM en COP/USD)" if cur == "USD" else "COP"
     if _PLT:
-        fig = estilo_fig(go.Figure(), P, 450, f"¿Cuál subió más? · variación % en {cur} desde {b.index[0]:%d/%m/%Y}")
+        fig = estilo_fig(go.Figure(), P, 450, f"¿Cuál subió más? · variación % en {nota} desde {b.index[0]:%d/%m/%Y}")
         for c in b.columns:
             fig.add_trace(go.Scatter(x=b.index, y=b[c] - 100, name=c, mode="lines",
                                      line=dict(color=P["serie"][c], width=2.6),
                                      hovertemplate="%{y:+.1f} %<extra>" + c + "</extra>"))
         fig.update_yaxes(ticksuffix=" %", tickformat="+.0f", zeroline=True, zerolinecolor=P["mut"], zerolinewidth=1)
         mostrar(fig, "g_cmp")
-    st.caption(f"Todas arrancan en 0 % el mismo día (primera fecha común), medidas en {cur}. +15 % = 15 % más caro que ese día.")
+    st.caption(f"Todas arrancan en 0 % el mismo día (primera fecha común), medidas en {nota}. +15 % = 15 % más caro que ese día.")
     usd = {n: s for n, s in vistas(series, trm, hoy, "USD", "bolsa").items() if len(s) > 10}
-    w = unir(usd, RANGOS[dias]).resample("W").last().ffill().pct_change().dropna()
-    if len(w) < 12 or w.shape[1] < 2:
+    # Semanas reales sin rellenar festivos con 0 % artificiales
+    w = unir(usd, RANGOS[dias]).resample("W-FRI").last().pct_change(fill_method=None)
+    if len(w.dropna(how="all")) < 12 or w.shape[1] < 2:
         return
-    cm = w.corr()
+    cm = w.corr(min_periods=10)
     cabeza = "<tr><th></th>" + "".join(f"<th>{escape(c)}</th>" for c in cm.columns) + "</tr>"
     cuerpo = ""
     for a in cm.index:
         fila = f"<td><b>{escape(a)}</b></td>"
         for c in cm.columns:
             v = float(cm.loc[a, c])
-            colr = P["serie"]["Aluminio"] if v >= 0 else P["serie"]["Cobre"]
-            fila += f'<td style="background:{rgba(colr, 0.08 + 0.5 * abs(v))}">{num(v, 2)}</td>'
+            if pd.isna(v):
+                fila += '<td class="mu">s/d</td>'
+            else:
+                colr = P["serie"]["Aluminio"] if v >= 0 else P["serie"]["Cobre"]
+                fila += f'<td style="background:{rgba(colr, 0.08 + 0.5 * abs(v))}">{num(v, 2)}</td>'
         cuerpo += f"<tr>{fila}</tr>"
-    par = max(((a, c, float(cm.loc[a, c])) for i, a in enumerate(cm.index) for c in cm.columns[i + 1:]),
-              key=lambda t: abs(t[2]))
-    md('<div style="margin-top:.6rem;font-weight:700;color:var(--txt)">¿Se mueven juntos? · variaciones semanales en USD</div>'
+    pares = [(a, c, float(cm.loc[a, c])) for i, a in enumerate(cm.index)
+             for c in cm.columns[i + 1:] if pd.notna(cm.loc[a, c])]
+    md('<div style="margin-top:.6rem;font-weight:700;color:var(--txt)">¿Se mueven juntos? · variaciones semanales en USD (y TRM)</div>'
        f'<div class="caja"><table><thead>{cabeza}</thead><tbody>{cuerpo}</tbody></table></div>')
-    rel = "se mueven en el mismo sentido" if par[2] > 0.3 else ("se mueven en sentidos opuestos" if par[2] < -0.3 else "casi no se relacionan")
-    st.caption(f"1,00 = idénticos · 0 = sin relación · negativo = opuestos. Los más ligados: {par[0]} y {par[1]} "
-               f"({num(par[2], 2)}): {rel}.")
+    if pares:
+        par = max(pares, key=lambda t: abs(t[2]))
+        rel = ("se mueven en el mismo sentido" if par[2] > 0.3
+               else ("se mueven en sentidos opuestos" if par[2] < -0.3 else "casi no se relacionan"))
+        st.caption(f"1,00 = idénticos · 0 = sin relación · negativo = opuestos. Los más ligados: {par[0]} y {par[1]} "
+                   f"({num(par[2], 2)}): {rel}.")
 
 
 def pestana_simulador(series, P):
@@ -1220,7 +1293,8 @@ def pestana_simulador(series, P):
     cop_kg = (d["cop"] / MAT[mat]["kg_u"]).dropna()
     usd_kg = (d["usd"] / MAT[mat]["kg_u"]).dropna()
     hoy_kg = float(cop_kg.iloc[-1])
-    p30, p12 = float(cop_kg.tail(30).mean()), float(ventana(cop_kg, 365).mean())
+    p30 = float(ventana(cop_kg, 30).mean())
+    p12 = float(ventana(cop_kg, 365).mean())
     kg_ef = kg_u * n_u * (1 + merma / 100)
     col = P["serie"][mat]
     md(tarjetas_stat([("Costo hoy", cop_corto(hoy_kg * kg_ef), f"US$ {num(float(usd_kg.iloc[-1]) * kg_ef, 0)} · TRM del día"),
@@ -1257,22 +1331,26 @@ def pestana_simulador(series, P):
     st.caption("Costo de este pedido si el precio en USD y la TRM cambian estos porcentajes desde hoy. Rojo = más caro · verde = más barato.")
 
 
-def pestana_fuentes(series, estado, P):
-    info = {TRM: ("datos.gov.co · Superfinanciera", "COP por USD", "oficial, diaria", "Dólar TRM (Banrep/Superfinanciera)"),
-            "USD/CNY": ("Yahoo Finance · CNY=X", "CNY por USD", "tipo de cambio (para el PVC)", "USD/CNY")}
+def pestana_fuentes(series, estado, P, sin_iva):
+    info = {TRM: ("datos.gov.co · Superfinanciera", "COP por USD", "Dólar TRM (Banrep/Superfinanciera)"),
+            "USD/CNY": ("Yahoo Finance · CNY=X", "CNY por USD", "USD/CNY")}
     for n, c in MAT.items():
         org = (f"Sina Finance · {c['ticker']} ({c['bolsa']})" if c["src"] == "sina"
                else f"Yahoo Finance · {c['ticker']} ({c['bolsa']})")
         if n == "Resina PVC" and _url_pvc():
             org = "CSV propio (PVC_CSV_URL)"
-        info[n] = (org, f"{c['nat']}/{c['u']}", "futuro continuo, con retraso", c["inv"])
+        info[n] = (org, f"{c['nat']}/{c['u']}", c["inv"])
     filas = []
     for n in SERIES + ["USD/CNY"]:
-        e, (org, un, nota, inv) = estado.get(n, {}), info[n]
+        e, (org, un, inv) = estado.get(n, {}), info[n]
         ult = ""
         if n in series:
             r = series[n].iloc[-1]
             ult = f"{num(r['nat'], 4 if MAT[n]['kg_u'] < 1 else 2)} {r['mon']}/{MAT[n]['u']}"
+            if n == "Resina PVC" and r["mon"] == "CNY" and sin_iva:
+                ult += " (c/IVA 13 %)"
+        elif e.get("ult_val") is not None:
+            ult = f"{num(e['ult_val'], 2 if n == TRM else 4)} {'COP/USD' if n == TRM else 'CNY/USD'}"
         if e.get("ok"):
             col = P["down"] if e["dias"] <= 3 else (P["warn"] if e["dias"] <= 7 else P["up"])
             col = P["warn"] if e.get("respaldo") else col
@@ -1285,11 +1363,11 @@ def pestana_fuentes(series, estado, P):
                           escape(org), escape(un), "\u2014", escape(inv), "\u2014", "0"])
     md(tabla_html(["Estado", "Serie", "Origen", "Unidad de bolsa", "Última cotización",
                    "Equivale en Investing", "Último dato", "Registros"], filas))
-    st.caption("«Última cotización» está en la unidad y moneda de la bolsa: compárala con Investing para validar. "
+    st.caption("«Última cotización» está en la unidad y moneda nativa de la bolsa: compárala directamente con Investing para validar. "
                "Pequeñas diferencias son normales (retraso de ~10 min y cambio de contrato).")
     with st.expander("Contraste con el FMI (precios LME, promedio mensual) — verificación opcional"):
         st.caption("Los futuros de Yahoo son COMEX (EE. UU.). El FMI publica el promedio mensual LME, referencia mundial. "
-                   "Diferencias de unos puntos son normales; si pasan de 10 %, conviene revisar.")
+                   "Diferencias de unos puntos son normales (prima EE. UU.); si pasan de 10 %, conviene revisar.")
         hay = False
         for n, c in MAT.items():
             if not c["fred"] or n not in series:
@@ -1311,11 +1389,11 @@ def pestana_fuentes(series, estado, P):
             st.caption("No se pudo obtener el contraste ahora; el tablero funciona igual.")
     st.markdown("""
 **Cómo se calcula cada cifra**
-- **Bolsa**: cobre en USD/libra, aluminio en USD/t métrica, acero HRC en USD/tonelada **corta** (907,18 kg), PVC en CNY/t (Dalian).
-- **COP = USD × TRM del mismo día** (la TRM oficial vigente en la fecha de cada precio; las vigencias futuras no se usan para valorar hoy).
-- **PVC**: futuro de Dalian en yuanes, convertido a dólares con USD/CNY y mostrado **sin IVA chino (13 %)** para comparar con referencias internacionales (`&pvciva=1` lo vuelve a mostrar con IVA). Es tendencia, no precio de importación a Colombia.
+- **Bolsa**: cobre en USD/libra (`HG=F`), aluminio en USD/t métrica (`ALI=F`), acero HRC en USD/tonelada **corta** (`HRC=F`, 907,18 kg), PVC en CNY/t (`V0` Dalian).
+- **COP = USD × TRM del mismo día** (TRM oficial vigente en la fecha de cada precio; las vigencias futuras nunca se usan para valorar hoy).
+- **PVC**: futuro de Dalian en yuanes, convertido a dólares con `USD/CNY` y mostrado **sin IVA chino (13 %)** para comparar con referencias internacionales (`&pvciva=1` lo vuelve a mostrar con IVA). Es tendencia, no precio de importación a Colombia.
 - Para usar tu propia cotización del PVC define `PVC_CSV_URL` (CSV `fecha,usd_t`).
-- Aluminio y acero HRC son contratos de poco volumen y referencia de EE. UU.: úsalos para tendencia y negociación, no como tarifa de compra.
+- **Acero HRC (`HRC=F`)** y **Aluminio (`ALI=F`)** son contratos de referencia de **EE. UU.** (HRC suele tener prima frente al acero asiático/colombiano por aranceles Sección 232 y menor liquidez diaria): úsalos para tendencia y negociación, no como tarifa de compra local.
 - Futuros continuos: pueden mostrar un salto pequeño el día que cambia el contrato activo.
 """)
 
@@ -1328,8 +1406,8 @@ def modo_analisis():
     ss.setdefault("unidad", "bolsa")
     P = PAL[ss["tema"]]
     inyectar_css(P, analisis=True)
-    series, trm, estado, hoy = panel(qp("pvciva", "0").lower() not in ("1", "true", "si", "sí"))
-    st.session_state["_panel"] = (series, trm)
+    sin_iva = qp("pvciva", "0").lower() not in ("1", "true", "si", "sí")
+    series, trm, estado, hoy = panel(sin_iva)
 
     c0, c1, c2, c3 = st.columns([1.5, 2.0, 2.0, 1.2])
     with c0:
@@ -1354,7 +1432,7 @@ def modo_analisis():
     cur = "COP" if moneda == "COP" else "USD"
     t1, t2, t3, t4 = st.tabs(["Tablero", "Histórico", "Comparar", "Simulador de costos"])
     with t1:
-        pestana_fuentes(series, estado, P)
+        pestana_fuentes(series, estado, P, sin_iva)
     with t2:
         pestana_historico(series, trm, hoy, moneda, unidad, P)
     with t3:
@@ -1387,16 +1465,15 @@ def modo_tv():
         paso = 12.0
     moneda = qp("moneda").upper()
     moneda = moneda if moneda in ("USD", "COP") else "AMBOS"
+    cur_cards = "COP" if moneda == "COP" else "USD"
     sin_iva = qp("pvciva", "0").lower() not in ("1", "true", "si", "sí")
-    st.session_state["_pvc_sin_iva"] = sin_iva
 
     series, trm, estado, hoy = panel(sin_iva)
-    st.session_state["_panel"] = (series, trm)
     if not series and trm.empty:
         st.error("Sin conexión con las fuentes de mercado. El tablero se recuperará solo.")
         return
 
-    su = vistas(series, trm, hoy, "USD", "bolsa")
+    su = vistas(series, trm, hoy, cur_cards, "bolsa")
     ks = {}
     for nom, s in su.items():
         k = kpis(s)
@@ -1405,7 +1482,7 @@ def modo_tv():
             ks[nom + "_s"] = s
     pl = _playlist(moneda)
     inyectar_css(P, len(pl), paso)
-    md(tablero_html(series, trm, estado, hoy, ks, pl, "bolsa", P, paso))
+    md(tablero_html(series, trm, estado, hoy, ks, pl, "bolsa", P, cur_cards, sin_iva))
 
 
 def _vigilante(minutos: int):

@@ -190,7 +190,7 @@ def insertar_novedad(con, p):
         "dias_por_mes": ({str(k): v for k, v in
                           nov.dias_por_mes(p["fi"], p["ff"], p["dom"]).items()}
                          if p["tipo"] != "FALTA" else None)
-    })
+    }, usuario, rol, nombre_usr)
     return nid
 
 tab_res, tab_new, tab_edit, tab_hist = st.tabs(
