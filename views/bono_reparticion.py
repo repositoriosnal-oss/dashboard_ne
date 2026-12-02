@@ -317,7 +317,7 @@ if periodo_metas is None or periodo_escala is None or periodo_general is None:
 
 # Opciones de Almacén
 lista_almacenes = sorted(df_fac["nom_almacen"].unique().tolist())
-TODOS_ALMS = "🏢 Todos los Almacenes"
+TODOS_ALMS = "Todos los Almacenes"
 opciones_almacen = [TODOS_ALMS] + [f"{NOM_A_COD.get(a, a)} — {a}" for a in lista_almacenes]
 
 alm_sel_label = col_f2.selectbox(
@@ -666,9 +666,9 @@ st.markdown("---")
 # PESTAÑAS DE VISTA
 # ============================================================
 tab_reparto_persona, tab_resumen_almacen, tab_auditoria_desc = st.tabs([
-    "👥 Liquidación y Repartición por Colaborador",
-    "🏬 Resumen y Cumplimiento por Almacén",
-    "🔍 Detalle de Deducciones Cruzadas"
+    " Liquidación y Repartición por Colaborador",
+    " Resumen y Cumplimiento por Almacén",
+    " Detalle de Deducciones Cruzadas"
 ])
 
 # ------------------------------------------------------------
@@ -677,7 +677,7 @@ tab_reparto_persona, tab_resumen_almacen, tab_auditoria_desc = st.tabs([
 with tab_reparto_persona:
     st.subheader(f"Liquidación Individual · {alm_sel_label}")
     if not df_ej.empty:
-        with st.expander("🧑‍💼 Ejecutivos Comerciales · evaluación individual y cuadre", expanded=True):
+        with st.expander(" Ejecutivos Comerciales · evaluación individual y cuadre", expanded=True):
             c1, c2, c3, c4 = st.columns(4)
             c1.metric("Pool EJECOM", f"${INFO_EJ['pool_valor']:,.2f}")
             c2.metric("Factor de reparto", f"{INFO_EJ['factor_pool']:.6f}", "pool ÷ liquidación de pagos")
