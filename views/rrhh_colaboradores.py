@@ -23,6 +23,7 @@ from src.conexion_db import (
     desvincular_ejecom,
 )
 from src.rrhh import ROLES_RRHH_CARGUE, auditar_rrhh
+from src import rrhh_carga_masiva as carga
 
 st.set_page_config(page_title="Colaboradores RRHH", layout="wide")
 st.title("Talento Humano — Colaboradores")
@@ -197,40 +198,6 @@ def _actualizar_datos_basicos(con, cid, d):
     """), {**d, "cid": cid})
 
 # ============================================================
-# PLANTILLA EXCEL (solo columnas de creación, con desplegables)
-# ============================================================
-def construir_plantilla():
-    cols = ["cedula", "nombre", "almacen", "cargo", "fecha_ingreso",
-            "en_periodo_prueba", "prueba_inicio", "prueba_fin"]
-    buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as xw:
-        pd.DataFrame(columns=cols).to_excel(xw, index=False, sheet_name="colaboradores")
-        ws = xw.sheets["colaboradores"]
-        dv_alm = DataValidation(type="list", formula1='"' + ", ".join(c for c, _ in ALMACENES) + '"', allow_blank=True)
-        dv_cargo = DataValidation(type="list", formula1='"' + ", ".join(CARGOS) + '"', allow_blank=True)
-        dv_sn = DataValidation(type="list", formula1='"SI,NO"', allow_blank=True)
-        ws.add_data_validation(dv_alm); dv_alm.add("C2:C1000")
-        ws.add_data_validation(dv_cargo); dv_cargo.add("D2:D1000")
-        ws.add_data_validation(dv_sn); dv_sn.add("F2:F1000")
-        for col in ["E", "G", "H"]:
-            for r in range(2, 1001):
-                ws[f"{col}{r}"].number_format = "YYYY-MM-DD"
-        pd.DataFrame({
-            "campo": cols,
-            "instruccion": [
-                "Obligatorio, solo números (5-12 dígitos)", "Obligatorio",
-                "Desplegable: código de almacén", "Desplegable: cargo",
-                "Fecha AAAA-MM-DD", "SI / NO",
-                "Solo si prueba = SI. Inicio (sugerido = fecha de ingreso)",
-                "Solo si prueba = SI. Fin (sugerido = inicio + 2 meses)"],
-        }).to_excel(xw, index=False, sheet_name="ayuda")
-        pd.DataFrame({"almacen_codigo": [c for c, _ in ALMACENES],
-                      "almacen_nombre": [n for _, n in ALMACENES]}).to_excel(
-            xw, index=False, sheet_name="catalogo_almacenes")
-        pd.DataFrame({"cargo": CARGOS}).to_excel(xw, index=False, sheet_name="catalogo_cargos")
-    return buf.getvalue()
-
-# ============================================================
 # VÍNCULO SAP DE EJECUTIVOS COMERCIALES (helpers de interfaz)
 # ============================================================
 SIN_VINCULO = "— Sin vínculo SAP por ahora —"
@@ -264,6 +231,151 @@ def _autocompletar_desde_sap():
     ced = r.get("cedula_sap")
     if pd.notna(ced) and str(ced).strip():
         st.session_state["new_ced"] = str(ced).strip()
+
+# ============================================================
+# CARGA MASIVA (Excel) — interfaz. La lógica vive en src/rrhh_carga_masiva.py
+# ============================================================
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _ejecutivos_libres():
+    """(catálogo SAP completo, ejecutivos de SAP aún sin vincular) o (None, None) si SAP no responde."""
+    try:
+        cat = catalogo_ejecutivos_sap()
+    except Exception:
+        return None, None
+    if cat is None or cat.empty:
+        return cat, None
+    return cat, cat[~cat["vinculado"]]
+
+
+def construir_plantilla(prellenar_ejecutivos=False):
+    _, libres = _ejecutivos_libres()
+    return carga.plantilla_bytes(ALMACENES, CARGOS, libres, prellenar_ejecutivos)
+
+
+def _carga_masiva_ui():
+    ok_prev = st.session_state.pop("_bulk_ok", None)
+    if ok_prev:
+        st.success(ok_prev)
+
+    cat, libres = _ejecutivos_libres()
+    n_libres = 0 if libres is None else len(libres)
+
+    # ---------------- Paso 1: plantilla ----------------
+    st.markdown("##### Paso 1 · Descarga la plantilla")
+    c1, c2 = st.columns(2)
+    c1.download_button("📄 Plantilla en blanco (.xlsx)", construir_plantilla(False),
+                       file_name="plantilla_colaboradores_th.xlsx", mime=XLSX_MIME,
+                       use_container_width=True, key="bulk_tpl_blank")
+    c2.download_button(f"🧑‍💼 Plantilla de ejecutivos comerciales ({n_libres} sin vincular en SAP)",
+                       construir_plantilla(True), file_name="plantilla_ejecutivos_comerciales_th.xlsx",
+                       mime=XLSX_MIME, use_container_width=True, disabled=n_libres == 0,
+                       help="Ya trae cada ejecutivo de SAP con su SlpCode y nombre. Solo completa "
+                            "cédula y fecha de ingreso de los que sean nuevos.", key="bulk_tpl_ejec")
+    with st.expander("¿Cómo se diligencia? (1 minuto)"):
+        st.markdown(
+            "- **Obligatorio:** `cedula` (solo números), `nombre`, `almacen`, `cargo`, `fecha_ingreso`.\n"
+            "- `almacen` y `cargo` tienen **desplegable**; también se aceptan el nombre del almacén y "
+            "mayúsculas/minúsculas.\n"
+            "- **Fechas:** `AAAA-MM-DD` o `DD/MM/AAAA`.\n"
+            "- **Periodo de prueba:** `en_periodo_prueba` = SI/NO. Si es SI y dejas las fechas vacías, "
+            "inicia el día de ingreso y dura 60 días.\n"
+            "- **Ejecutivos comerciales:** escribe su `slp_code` (hoja *ejecutivos_sap_sin_vincular*). "
+            "El almacén (EJECOM), el cargo y el nombre se completan solos; **la cédula la pones tú**.\n"
+            "- Las filas **sin cédula ni fecha de ingreso se omiten**: puedes dejar en la plantilla de "
+            "ejecutivos los que no sean ingresos nuevos.\n"
+            "- Antes de guardar verás una revisión fila por fila; **nada se graba hasta que confirmes**.")
+
+    # ---------------- Paso 2: subir ----------------
+    st.markdown("##### Paso 2 · Sube el Excel diligenciado")
+    n_up = st.session_state.get("_bulk_n", 0)
+    upl = st.file_uploader("Archivo .xlsx", type=["xlsx"], key=f"bulk_up_{n_up}")
+    o1, o2 = st.columns(2)
+    permitir = o1.checkbox("Permitir ejecutivos comerciales sin vínculo SAP", key="bulk_perm",
+                           help="Se crean, pero NO reciben bono hasta vincularlos en "
+                                "Editar / Movimientos ▸ Vínculo con SAP.")
+    solo_ok = o2.checkbox("Si hay errores, importar solo las filas válidas", key="bulk_solo_ok",
+                          help="Por defecto, si una sola fila tiene error no se guarda nada.")
+    if upl is None:
+        st.info("Sube el archivo para ver la revisión. Todavía no se guarda nada.")
+        return
+
+    try:
+        df_in = carga.leer_excel(upl.getvalue())
+    except ValueError as e:
+        st.error(str(e))
+        return
+    except Exception as e:
+        st.error(f"No se pudo leer el archivo: {e}")
+        return
+    if df_in.empty:
+        st.warning("El archivo no tiene filas diligenciadas.")
+        return
+
+    existentes = set(conn.query("SELECT cedula FROM rrhh.colaboradores", ttl=0)["cedula"].astype(str))
+    res, regs = carga.validar(df_in, ALMACENES, CARGOS, existentes, cat, permitir_sin_vinculo=permitir)
+
+    # ---------------- Paso 3: revisar y confirmar ----------------
+    st.markdown("##### Paso 3 · Revisa y confirma")
+    est = res["_estado"]
+    n_err = int((est == "ERROR").sum())
+    m = st.columns(5)
+    m[0].metric("Filas leídas", len(res))
+    m[1].metric("✅ Listas", int((est == "LISTA").sum()))
+    m[2].metric("⚠️ Con aviso", int((est == "AVISO").sum()))
+    m[3].metric("❌ Con error", n_err)
+    m[4].metric("⏭️ Omitidas", int((est == "OMITIDA").sum()))
+
+    ver = st.radio("Ver", ["Todas", "Solo errores", "Solo avisos"], horizontal=True, key="bulk_ver")
+    vista = res
+    if ver == "Solo errores":
+        vista = res[est == "ERROR"]
+    elif ver == "Solo avisos":
+        vista = res[est == "AVISO"]
+    st.dataframe(vista.drop(columns="_estado"), use_container_width=True, hide_index=True)
+    if n_err:
+        st.download_button("Descargar reporte de errores (CSV)",
+                           res[est == "ERROR"].drop(columns="_estado").to_csv(index=False).encode("utf-8-sig"),
+                           file_name="errores_carga_colaboradores.csv", mime="text/csv", key="bulk_err_csv")
+
+    n_imp = len(regs)
+    if n_err and not solo_ok:
+        st.warning(f"Hay {n_err} fila(s) con error, por eso **no se guardará nada**. Corrige el Excel y "
+                   "vuelve a subirlo, o marca «importar solo las filas válidas».")
+    elif n_err:
+        st.info(f"Se importarán {n_imp} fila(s) válidas; las {n_err} con error se omiten.")
+    n_ejec_sin = sum(1 for r in regs if r["alm"] == "EJECOM" and r["slp"] is None)
+    if n_ejec_sin:
+        st.warning(f"{n_ejec_sin} ejecutivo(s) se crearán **sin vínculo SAP** y no recibirán bono hasta vincularlos.")
+
+    if st.button(f"Importar {n_imp} colaborador(es)", type="primary", key="bulk_go",
+                 disabled=(n_imp == 0 or (n_err > 0 and not solo_ok))):
+        try:
+            with conn.session as con:
+                try:
+                    n_ok = carga.importar(con, regs, _crear_colaborador, _nueva_asignacion,
+                                          auditar_rrhh, archivo=upl.name)
+                    con.commit()
+                except Exception:
+                    con.rollback()
+                    raise
+        except carga.ErrorFila as e:
+            st.error("No se guardó nada. " + e.mensaje_amigable())
+            return
+        except Exception as e:
+            st.error(f"No se guardó nada: {e}")
+            return
+        catalogo_ejecutivos_sap.clear()
+        mapa_ejecom_vinculos.clear()
+        n_vinc = sum(1 for r in regs if r["slp"] is not None)
+        st.session_state["_bulk_ok"] = (
+            f"✅ {n_ok} colaborador(es) creado(s)"
+            + (f", {n_vinc} vinculado(s) a SAP" if n_vinc else "")
+            + ". Ya aparecen en la pestaña Resumen.")
+        st.session_state["_bulk_n"] = n_up + 1          # nuevo uploader => queda vacío
+        st.rerun()
+
 
 # ============================================================
 # PESTAÑAS
@@ -435,6 +547,9 @@ with tab_new:
                                      "Recarga la página para ver el catálogo actualizado.")
                         else:
                             st.error(f"{e}")
+
+    else:
+        _carga_masiva_ui()
 
 # ------------------------------------------------------------
 # EDITAR / MOVIMIENTOS
