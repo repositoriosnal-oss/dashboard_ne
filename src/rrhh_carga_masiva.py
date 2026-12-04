@@ -90,10 +90,8 @@ def _limpiar_cedula(v) -> str:
 def _cedula_ok(c: str) -> bool:
     return re.fullmatch(r"\d{5,12}", c or "") is not None
 
-
 def _es_notacion_cientifica(s: str) -> bool:
-    return re.fullmatch(r"\d+(\.\d+)?[eE]\+?\d+", s or "") is not None
-
+    return re.fullmatch(r"\d+(?:\.\d+)?[eE][+-]?\d+", s or "") is not None
 
 def parse_fecha(v):
     """Devuelve (date | None, ok). ok=False si hay texto pero no se pudo interpretar.

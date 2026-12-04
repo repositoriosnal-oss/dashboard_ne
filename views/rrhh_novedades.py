@@ -5,6 +5,9 @@ Reglas: 1 día de ausencia = 3,3333% (base 30); dominical opcional = +1 día (pr
 domingo posterior a la fecha fin); máx. 3 faltas por persona y periodo;
 total = % faltas + % días, con tope de 100%.
 """
+
+import hashlib
+from src import rrhh_novedades_carga as cnov
 import io
 import json
 from collections import Counter
@@ -420,76 +423,141 @@ with tab_new:
         
     st.markdown("---")
     st.subheader("Carga masiva (Excel)")
-    st.caption("Una fila por novedad: si una persona tuvo dos faltas, o una falta y una ausencia, use una fila por cada una.")
-    cols_x = ["cedula", "tipo", "grado_falta", "fecha_falta", "fecha_inicio", "fecha_fin", "incluye_dominical", "observacion"]
-    bufx = io.BytesIO()
-    with pd.ExcelWriter(bufx, engine="openpyxl") as xw:
-        pd.DataFrame(columns=cols_x).to_excel(xw, index=False, sheet_name="novedades")
-        ws = xw.sheets["novedades"]
-        dv_t = DataValidation(type="list", formula1='"' + ",".join(nov.TIPOS_NOVEDAD) + '"', allow_blank=False)
-        dv_g = DataValidation(type="list", formula1='"' + ",".join(list(MAP_GRADO.keys())) + '"', allow_blank=True)
-        dv_sn = DataValidation(type="list", formula1='"SI,NO"', allow_blank=True)
-        ws.add_data_validation(dv_t); dv_t.add("B2:B1000")
-        ws.add_data_validation(dv_g); dv_g.add("C2:C1000")
-        ws.add_data_validation(dv_sn); dv_sn.add("G2:G1000")
-        for col in ("D", "E", "F"):
-            for r in range(2, 1001): ws[f"{col}{r}"].number_format = "YYYY-MM-DD"
-        pd.DataFrame({"campo": cols_x, "instruccion": [
-            "Cédula del colaborador activo", "Desplegable: FALTA o tipo de ausencia",
-            "(solo aplica si tipo = FALTA) Desplegable Tipo 1/2/3",
-            "(solo aplica si tipo = FALTA) Día de la falta; define el periodo",
-            "(solo ausencias) AAAA-MM-DD", "(solo ausencias) AAAA-MM-DD, mayor o igual al inicio",
-            "(solo ausencias) SI / NO", "Observación o justificación (opcional)"]
-        }).to_excel(xw, index=False, sheet_name="ayuda")
-        
-    st.download_button("Descargar plantilla (.xlsx)", bufx.getvalue(),
-                       file_name="plantilla_novedades_th.xlsx",
-                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-                       
-    upl = st.file_uploader("Subir Excel diligenciado", type=["xlsx"], key="nov_upl")
-    if upl:
-        dfx = pd.read_excel(upl, sheet_name="novedades")
-        dfx.columns = [str(c).strip().lower() for c in dfx.columns]
-        plan_x, errs_x = [], []
-        for i, r in dfx.iterrows():
-            ced = str(r.get("cedula", "")).strip()
-            cid = CED_ID.get(ced)
-            if cid is None:
-                errs_x.append(f"Fila {i + 2}: cédula {ced} no existe o no está activa.")
-                continue
-            tipo = str(r.get("tipo", "")).strip().upper()
-            if tipo == "FALTA":
-                grado = _texto(r.get("grado_falta"))
-                fi = _pdate(r.get("fecha_falta")) or _pdate(r.get("fecha_inicio"))
-                ff, dom = fi, False
-            else:
-                grado = None
-                fi, ff = _pdate(r.get("fecha_inicio")), _pdate(r.get("fecha_fin"))
-                dom = _pbool(r.get("incluye_dominical"))
-            e, w = nov.validar_novedad(tipo, grado, fi, ff, dom, periodo=mes)
-            errs_x += [f"Fila {i + 2}: {x}" for x in e]
-            plan_x.append({"origen": "Excel", "cid": cid, "tipo": tipo, "grado": grado,
-                           "tipo_falta_id": MAP_GRADO.get(grado), "fi": fi, "ff": ff,
-                           "dom": dom, "obs": _texto(r.get("observacion")), "avisos": w})
-                           
-        fx_tot = (Counter(n["colaborador_id"] for n in filas_mes if n["tipo"] == "FALTA")
-                  + Counter(p["cid"] for p in plan_x if p["tipo"] == "FALTA"))
-        for cid, n in fx_tot.items():
-            if n > nov.MAX_FALTAS_POR_PERIODO:
-                errs_x.append(f"{COL_INFO[cid]['nombre']} quedaría con {n} faltas en el periodo.")
-                
-        if plan_x:
-            st.dataframe(pd.DataFrame(plan_x).drop(columns=["cid", "tipo_falta_id", "avisos", "origen"]),
-                         use_container_width=True, hide_index=True)
-        if errs_x:
-            st.error("No se importará nada. Corrige:\n" + "\n".join(errs_x))
-        elif plan_x and st.button(f"Confirmar carga ({len(plan_x)} filas)", type="primary", key="x_save"):
-            with conn.session as con:
-                for p in plan_x:
-                    insertar_novedad(con, p)
-                con.commit()
-            flash(f"{len(plan_x)} novedades importadas y auditadas.", "success")
-            st.rerun()
+    st.caption(f"Las novedades se registran en el periodo seleccionado arriba: "
+               f"**{dist.etiqueta_mes(mes)}**. Una fila por novedad: si una persona tuvo "
+               "dos faltas, o una falta y una ausencia, usa una fila por cada una.")
+
+    # ---------- Paso 1: plantilla ----------
+    st.markdown("##### Paso 1 · Descarga la plantilla")
+    _alms = sorted(COLS["almacen"].dropna().unique().tolist()) if not COLS.empty else []
+    p1, p2 = st.columns([2, 1])
+    with p1:
+        alm_plant = st.selectbox("Pre-llenar con los colaboradores de un almacén",
+                                 ["(plantilla en blanco)"] + _alms, key="nov_plant_alm")
+    with p2:
+        st.markdown('<div style="height:1.7rem"></div>', unsafe_allow_html=True)
+        _pre = alm_plant != "(plantilla en blanco)"
+        _pers = COLS if not _pre else COLS[COLS["almacen"] == alm_plant]
+        st.download_button(
+            f"📄 {'Plantilla de ' + alm_plant if _pre else 'Plantilla en blanco'} ({len(_pers) if _pre else 0} filas)",
+            cnov.plantilla_bytes(COLS, list(MAP_GRADO.keys()), list(nov.TIPOS_NOVEDAD),
+                                 prellenar=_pre, almacen=alm_plant if _pre else None),
+            file_name=f"plantilla_novedades_{'pre_' + alm_plant if _pre else 'blanco'}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True, key="nov_plant_dl")
+    st.caption("En la plantilla pre-llenada, **completa solo las filas de quienes tuvieron novedad**: "
+               "las que queden sin `tipo` se omiten solas, sin marcar error.")
+
+    # ---------- Paso 2: subir ----------
+    st.markdown("##### Paso 2 · Sube el archivo")
+    _n_up = st.session_state.get("nov_upl_n", 0)
+    upl = st.file_uploader("Archivo .xlsx", type=["xlsx"], key=f"nov_upl_{_n_up}")
+
+    if upl is None:
+        st.info("Sube el archivo para ver la revisión. Todavía no se guarda nada.")
+    else:
+        _firma = hashlib.md5(upl.getvalue()).hexdigest()
+        if st.session_state.get("nov_firma_ok") == _firma:
+            st.success("✅ Este archivo ya se importó. Sube otro o revisa el aviso de arriba.")
+        else:
+            try:
+                dfx = cnov.leer_excel(upl.getvalue())
+            except ValueError as e:
+                st.error(str(e)); dfx = None
+            except Exception as e:
+                st.error(f"No se pudo leer el archivo: {e}"); dfx = None
+
+            if dfx is not None and dfx.empty:
+                st.warning("El archivo no tiene filas diligenciadas.")
+            elif dfx is not None:
+                res, regs = cnov.validar(
+                    dfx, personas=COLS, grados=list(MAP_GRADO.keys()),
+                    tipos=list(nov.TIPOS_NOVEDAD), mes=mes, mapa_grado=MAP_GRADO,
+                    ya_en_mes=novedades_del_mes(NOV, mes), reglas=nov,
+                    max_faltas=nov.MAX_FALTAS_POR_PERIODO)
+
+                est = res["_estado"]
+                n_err = int((est == "ERROR").sum())
+                n_imp = len(regs)
+
+                st.markdown("##### Paso 3 · Revisa y confirma")
+                m = st.columns(5)
+                m[0].metric("Filas leídas", len(res))
+                m[1].metric("✅ Listas", int((est == "LISTA").sum()))
+                m[2].metric("⚠️ Con aviso", int((est == "AVISO").sum()))
+                m[3].metric("❌ Con error", n_err)
+                m[4].metric("⏭️ Omitidas", int((est == "OMITIDA").sum()))
+
+                ver = st.radio("Ver", ["Todas", "Solo errores", "Solo avisos", "Solo importables"],
+                               horizontal=True, key="nov_bulk_ver")
+                vista = res
+                if ver == "Solo errores":
+                    vista = res[est == "ERROR"]
+                elif ver == "Solo avisos":
+                    vista = res[est == "AVISO"]
+                elif ver == "Solo importables":
+                    vista = res[est.isin(["LISTA", "AVISO"])]
+                st.dataframe(vista.drop(columns="_estado"), use_container_width=True,
+                             hide_index=True,
+                             column_config={
+                                 "% falta": st.column_config.NumberColumn(format="%.2f%%"),
+                                 "% días": st.column_config.NumberColumn(format="%.2f%%")})
+
+                if n_err:
+                    st.download_button(
+                        "Descargar reporte de errores (CSV)",
+                        res[est == "ERROR"].drop(columns="_estado").to_csv(index=False).encode("utf-8-sig"),
+                        file_name="errores_novedades.csv", mime="text/csv", key="nov_err_csv")
+                    st.error(f"Hay {n_err} fila(s) con error: **no se guardará nada**. "
+                             "Corrige el archivo (columna *Detalle*) y vuelve a subirlo.")
+
+                # Total por persona, con lo que ya existe en el mes
+                if n_imp:
+                    st.markdown("###### Total por persona en el periodo (lo que ya existe + lo nuevo)")
+                    _por = {}
+                    for n in novedades_del_mes(NOV, mes):
+                        _por.setdefault(n["colaborador_id"], []).append(
+                            {k: n[k] for k in ("tipo", "tipo_falta_id", "grado",
+                                               "fecha_inicio", "fecha_fin", "incluye_dominical")})
+                    for p in regs:
+                        _por.setdefault(p["cid"], []).append(
+                            {"tipo": p["tipo"], "tipo_falta_id": p["tipo_falta_id"], "grado": p["grado"],
+                             "fecha_inicio": p["fi"], "fecha_fin": p["ff"], "incluye_dominical": p["dom"]})
+                    _tot = []
+                    for cid, ns in _por.items():
+                        r = nov.calcular_persona_mes(ns, CONFIG, mes)
+                        _tot.append({"Colaborador": COL_INFO[cid]["nombre"],
+                                     "% faltas": r["pct_faltas"], "Días ausencia": r["dias_total"],
+                                     "% días": r["pct_dias"], "% total descuento": r["total"],
+                                     "Tope 100%": "SÍ" if r["tope_aplicado"] else ""})
+                    st.dataframe(pd.DataFrame(_tot), use_container_width=True, hide_index=True,
+                                 column_config={"% faltas": st.column_config.NumberColumn(format="%.2f%%"),
+                                                "% días": st.column_config.NumberColumn(format="%.2f%%"),
+                                                "% total descuento": st.column_config.NumberColumn(format="%.2f%%")})
+
+                if st.button(f"Importar {n_imp} novedad(es)", type="primary",
+                             key="nov_bulk_go", disabled=(n_imp == 0 or n_err > 0)):
+                    try:
+                        with conn.session as con:
+                            try:
+                                n_ok = cnov.importar(
+                                    con, regs, insertar_novedad,
+                                    auditar=lambda t, r_, a, ant, des, con=None: auditar_con(
+                                        con, t, r_, a, ant, des, usuario, rol, nombre_usr),
+                                    archivo=upl.name)
+                                con.commit()
+                            except Exception:
+                                con.rollback()
+                                raise
+                    except cnov.ErrorFila as e:
+                        st.error("No se guardó nada. " + e.mensaje_amigable())
+                    except Exception as e:
+                        st.error(f"No se guardó nada (transacción revertida): {e}")
+                    else:
+                        st.session_state["nov_firma_ok"] = _firma
+                        st.session_state["nov_upl_n"] = _n_up + 1
+                        flash(f"{n_ok} novedad(es) importadas y auditadas.", "success")
+                        st.rerun()
 
 # ------------------------------------------------------------
 # EDITAR PERIODO
