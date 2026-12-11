@@ -220,10 +220,18 @@ f_min = df_fechas["f_min"].iloc[0]
 f_max = df_fechas["f_max"].iloc[0]
 
 # Inventario (snapshot) + filtros compartidos (almacén/línea/artículo, SIN fecha)
-try:
-    df_inv = cargar_inventario_articulos()
-except Exception:
+# Si la tabla aún no existe en esta base, no llamamos a la función:
+# así no aparece el banner "Error cargando inventario" y el módulo opera solo con ventas.
+if _tabla_existe("sap_raw.inventario_articulos"):
+    try:
+        df_inv = cargar_inventario_articulos()
+    except Exception:
+        df_inv = pd.DataFrame()
+else:
     df_inv = pd.DataFrame()
+    st.info("📦 El inventario aún no se ha sincronizado en este servidor. "
+            "Las ventas sí están disponibles; los indicadores de stock aparecerán "
+            "cuando se ejecute la sincronización de inventario.")
 
 # ============================================================
 # FILTROS LATERALES
@@ -278,21 +286,30 @@ with st.sidebar:
         st.markdown("##### 🔄 Sincronización de Rotación")
     #    st.caption("Actualiza manualmente ventas e inventario (reemplaza al Programador de Tareas hasta su activación)")
         if st.button(
-            "🔄 Actualizar Rotación + Inventario",
-            icon=":material/sync:",
-            type="primary",
-            use_container_width=True,
-            key="btn_sync_rotacion_manual",
-        ):
-            with st.spinner("Sincronizando rotación e inventario desde SAP..."):
-                ok1 = sincronizar_rotacion_articulos()
-                ok2 = sincronizar_inventario_articulos()
-            if ok1 and ok2:
-                st.cache_data.clear()
-                st.sidebar.success("✅ Rotación e inventario actualizados")
-                st.rerun()
-            else:
-                st.sidebar.error("❌ Error en la sincronización. Revisa la terminal.")
+                "🔄 Actualizar Rotación + Inventario",
+                icon=":material/sync:",
+                type="primary",
+                use_container_width=True,
+                key="btn_sync_rotacion_manual",
+            ):
+                with st.spinner("Sincronizando ventas en unidades desde SAP..."):
+                    ok_rot = sincronizar_rotacion_articulos()
+                with st.spinner("Sincronizando foto de inventario desde SAP..."):
+                    ok_inv = sincronizar_inventario_articulos()
+
+                # Cada una se informa por separado: un fallo no anula a la otra
+                if ok_rot:
+                    st.sidebar.success("✅ Ventas (rotación) actualizadas")
+                else:
+                    st.sidebar.error("❌ Rotación: falló. Revisa la terminal del servidor.")
+                if ok_inv:
+                    st.sidebar.success("✅ Inventario actualizado")
+                else:
+                    st.sidebar.error("❌ Inventario: falló. Revisa la terminal del servidor.")
+
+                if ok_rot or ok_inv:      # 👈 basta una para refrescar
+                    st.cache_data.clear()
+                    st.rerun()
     # ============================================================
     # FIN BLOQUE TEMPORAL
     # ============================================================
