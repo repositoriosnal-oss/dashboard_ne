@@ -63,25 +63,40 @@ ESTADOS_STOCK = ["🔴 Bajo mínimo", "🟢 En rango", "🟡 Sobre stock"]
 # CARGAS CACHEADAS (SQL agrega → rápido y liviano)
 # ============================================================
 @st.cache_data(ttl=3600, show_spinner="Cargando dimensiones...")
+def _tabla_existe(nombre_completo: str) -> bool:
+    """True si la relación existe en PostgreSQL ('esquema.tabla')."""
+    try:
+        r = conn.query("SELECT to_regclass(:n) AS oid", params={"n": nombre_completo}, ttl=0)
+        return bool(r.iloc[0]["oid"])
+    except Exception:
+        return False
+
+
+@st.cache_data(ttl=3600, show_spinner="Cargando dimensiones...")
 def cargar_dimensiones():
+    # Si aún no se ha sincronizado en este servidor, NO reventamos: devolvemos vacío
+    # para que la vista pueda mostrar el panel de primera sincronización.
+    if not _tabla_existe("sap_raw.rotacion_articulos"):
+        return (pd.DataFrame({"f_min": [None], "f_max": [None]}),
+                pd.DataFrame(columns=["nombre_almacen"]),
+                pd.DataFrame(columns=["nombre_linea"]),
+                pd.DataFrame(columns=["codigo_articulo"]))
+
     df_fechas = conn.query("""
         SELECT MIN(fecha_contabilizacion)::date AS f_min,
                MAX(fecha_contabilizacion)::date AS f_max
         FROM sap_raw.rotacion_articulos
         WHERE fecha_contabilizacion >= '2025-04-01'
-    """)
+    """, ttl=0)
     df_almacenes = conn.query("""
-        SELECT DISTINCT nombre_almacen FROM sap_raw.rotacion_articulos
-        ORDER BY nombre_almacen
-    """)
+        SELECT DISTINCT nombre_almacen FROM sap_raw.rotacion_articulos ORDER BY nombre_almacen
+    """, ttl=0)
     df_lineas = conn.query("""
-        SELECT DISTINCT nombre_linea FROM sap_raw.rotacion_articulos
-        ORDER BY nombre_linea
-    """)
+        SELECT DISTINCT nombre_linea FROM sap_raw.rotacion_articulos ORDER BY nombre_linea
+    """, ttl=0)
     df_articulos = conn.query("""
-        SELECT DISTINCT codigo_articulo FROM sap_raw.rotacion_articulos
-        ORDER BY codigo_articulo
-    """)
+        SELECT DISTINCT codigo_articulo FROM sap_raw.rotacion_articulos ORDER BY codigo_articulo
+    """, ttl=0)
     return df_fechas, df_almacenes, df_lineas, df_articulos
 
 
@@ -175,14 +190,40 @@ st.caption("Ventas en unidades")
 df_fechas, df_almacenes, df_lineas, df_articulos_dim = cargar_dimensiones()
 
 if df_fechas.empty or df_fechas["f_min"].iloc[0] is None:
-    st.warning("No hay datos de rotación aún.")
+    st.info("📦 Aún no hay datos de rotación en esta base de datos.")
+    st.caption("La tabla `sap_raw.rotacion_articulos` se crea en la primera sincronización desde SAP. "
+               "En este servidor todavía no se ha ejecutado.")
+
+    if st.session_state.get("rol_actual") in ["gerente", "admin"]:
+        st.markdown("##### 🔄 Primera sincronización")
+        st.caption("Trae las ventas en unidades desde el 01/04/2025 y la foto actual de inventario. "
+                   "La primera carga puede tardar varios minutos: no cierres la página.")
+        if st.button("🔄 Sincronizar Rotación + Inventario ahora", type="primary",
+                     key="btn_sync_rot_primera", use_container_width=True):
+            with st.spinner("Sincronizando desde SAP HANA..."):
+                ok1 = sincronizar_rotacion_articulos()
+                ok2 = sincronizar_inventario_articulos()
+            if ok1 and ok2:
+                st.cache_data.clear()
+                st.success("✅ Sincronización completada. Recargando...")
+                st.rerun()
+            else:
+                st.error("❌ La sincronización no terminó. Revisa la terminal del servidor: "
+                         "driver ODBC de SAP HANA, credenciales en `.streamlit/secrets.toml` "
+                         "y permisos de escritura en el esquema `sap_raw`.")
+    else:
+        st.warning("Pide a un usuario con rol **Gerencia** o **Administrador** que entre a este "
+                   "mismo módulo y ejecute la primera sincronización.")
     st.stop()
 
 f_min = df_fechas["f_min"].iloc[0]
 f_max = df_fechas["f_max"].iloc[0]
 
 # Inventario (snapshot) + filtros compartidos (almacén/línea/artículo, SIN fecha)
-df_inv = cargar_inventario_articulos()
+try:
+    df_inv = cargar_inventario_articulos()
+except Exception:
+    df_inv = pd.DataFrame()
 
 # ============================================================
 # FILTROS LATERALES
