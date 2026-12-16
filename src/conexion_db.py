@@ -1,9 +1,38 @@
+import time
 import streamlit as st
 import pandas as pd
 import numpy as np
+from datetime import date as _date, timedelta as _td
 import pyodbc
 from sqlalchemy import create_engine, text
 from psycopg2.extensions import register_adapter, AsIs
+
+import io as _io
+import csv as _csv
+
+# False = una consulta por tabla (más rápido). True = partir por meses con conexión
+# nueva por tramo (más lento, pero sobrevive a caídas de socket rc=10053).
+SAP_TRAMOS_MES = False
+
+
+def _copy_bulk(eng, df, tabla, schema="sap_raw"):
+    """Carga masiva por COPY. La tabla debe existir y estar vacía (o sin índices)."""
+    if df.empty:
+        return 0
+    buf = _io.StringIO()
+    df.to_csv(buf, index=False, header=False, na_rep="\\N", quoting=_csv.QUOTE_ALL)
+    buf.seek(0)
+    cols = ", ".join(f'"{c}"' for c in df.columns)
+    sql = (f'COPY "{schema}"."{tabla}" ({cols}) FROM STDIN '
+           f"WITH (FORMAT csv, NULL '\\N', FORCE_NULL ({cols}))")
+    raw = eng.raw_connection()
+    try:
+        with raw.cursor() as cur:
+            cur.copy_expert(sql, buf)
+        raw.commit()
+    finally:
+        raw.close()
+    return len(df)
 
 # Adaptadores para que psycopg2 entienda los tipos de numpy
 register_adapter(np.int64, AsIs)
@@ -22,11 +51,66 @@ from src.bono_config import (
 CADENA_CONEXION_PG = st.secrets["postgres"]["url"]
 conn = st.connection("postgresql", type="sql", url=CADENA_CONEXION_PG)
 
+def _conectar_sap():
+    """Conexión nueva a SAP HANA (una por tramo: si el socket muere, no arrastra todo)."""
+    c = st.secrets["sap"]
+    return pyodbc.connect(
+        f"DRIVER={c['driver']};SERVERNODE={c['server']};UID={c['user']};PWD={c['password']}"
+    )
+
+
+def _tramos_mensuales(desde, hasta):
+    """[(2025-04-01, 2025-04-30), (2025-05-01, 2025-05-31), ...] hasta `hasta`."""
+    ini = pd.Timestamp(desde).normalize()
+    fin_total = pd.Timestamp(hasta).normalize()
+    while ini <= fin_total:
+        fin_mes = (ini + pd.offsets.MonthEnd(0)).normalize()
+        yield ini.date(), min(fin_mes, fin_total).date()
+        ini = fin_mes + pd.Timedelta(days=1)
+
+
+def _leer_sap_tramos(plantilla_sql, tok_desde, tok_hasta, desde, hasta, etiqueta,
+                     reintentos=2):
+    """Ejecuta la misma consulta partida por meses. Conexión nueva por tramo + reintento.
+    Imprime filas y segundos de cada tramo para saber exactamente dónde se va el tiempo."""
+    partes, total_t = [], 0.0
+    for ini, fin in _tramos_mensuales(desde, hasta):
+        q = plantilla_sql.replace(tok_desde, ini.isoformat()).replace(tok_hasta, fin.isoformat())
+        ultimo_err = None
+        for intento in range(reintentos + 1):
+            con = None
+            try:
+                con = _conectar_sap()
+                t0 = time.perf_counter()
+                df = pd.read_sql(q, con)
+                dt = time.perf_counter() - t0
+                total_t += dt
+                partes.append(df)
+                print(f"  {etiqueta} {ini:%Y-%m}: {len(df):>9,} filas  {dt:6.1f}s"
+                      + (f"  (reintento {intento})" if intento else ""))
+                ultimo_err = None
+                break
+            except Exception as e:
+                ultimo_err = e
+                print(f"  ⚠ {etiqueta} {ini:%Y-%m} intento {intento+1} falló: {str(e)[:120]}")
+                time.sleep(1.5 * (intento + 1))
+            finally:
+                try:
+                    if con is not None:
+                        con.close()
+                except Exception:
+                    pass
+        if ultimo_err is not None:
+            raise RuntimeError(f"{etiqueta} {ini:%Y-%m} agotó reintentos: {ultimo_err}")
+    print(f"  ── {etiqueta} TOTAL: {sum(len(p) for p in partes):,} filas en {total_t:.1f}s")
+    return pd.concat(partes, ignore_index=True) if partes else pd.DataFrame()
+
 # ============================================================
 # FUNCIÓN PRINCIPAL DE SINCRONIZACIÓN ELT DESDE SAP
 # ============================================================
 def ejecutar_sincronizacion_desde_sap():
     """Extrae datos de SAP HANA y los almacena en PostgreSQL"""
+    _t0 = time.perf_counter()      # ← arranque REAL de esta sincronización
     try:
         sap_conf = st.secrets["sap"]
         conn_str_sap = (
@@ -185,7 +269,8 @@ def ejecutar_sincronizacion_desde_sap():
         # ============================================================
         MESES_HISTORICO_VENTAS = 14  # reservado para producción
         FECHA_INICIO_AUDITORIA = "2025-04-01"
-        FECHA_FIN_AUDITORIA = "2026-12-31"
+        FECHA_FIN_AUDITORIA = (_date.today() + _td(days=1)).isoformat()   # ← mañana, siempre
+        _TOK_D, _TOK_H = "__DESDE__", "__HASTA__"     # 🆕 marcadores para partir por mes
 
         # ============================================================
         # 🆕 QUERY: VENTAS NETAS (Facturas - Notas Crédito)
@@ -429,75 +514,111 @@ def ejecutar_sincronizacion_desde_sap():
               AND T0."DocDate" >= '{FECHA_INICIO_AUDITORIA}'
               AND T0."DocDate" <= '{FECHA_FIN_AUDITORIA}'
         """
-        
+        _t_sap = time.perf_counter()
         # ============================================================
-        # 2. EJECUTAR QUERIES EN SAP
+        # 2. QUERIES EN SAP — medición por tabla y total
+        #    Las 8 livianas van en la conexión ya abierta.
+        #    Las 3 pesadas van cada una en su propia conexión (si el socket
+        #    muere, no arrastra a las demás) y opcionalmente por tramos mensuales.
         # ============================================================
-        df_remisiones = pd.read_sql(query_remisiones, conexion_sap)
-        df_colaboradores = pd.read_sql(query_colaboradores, conexion_sap)
-        df_cotizaciones = pd.read_sql(query_cotizaciones, conexion_sap)
-        df_ordenes = pd.read_sql(query_ordenes, conexion_sap)
-        df_solicitudes = pd.read_sql(query_solicitudes, conexion_sap)
-        df_traslados = pd.read_sql(query_traslados, conexion_sap)
-        df_facturas = pd.read_sql(query_facturas, conexion_sap)
-        df_notas = pd.read_sql(query_notas, conexion_sap)
-        df_ventas_netas = pd.read_sql(query_ventas_netas, conexion_sap)
-        df_bonos_pagos = pd.read_sql(query_bonos_pagos, conexion_sap)
-        df_bonos_anticipos = pd.read_sql(query_bonos_anticipos, conexion_sap)        
+        queries_livianas = {
+            "remisiones":            query_remisiones,
+            "colaboradores":         query_colaboradores,
+            "cotizaciones":          query_cotizaciones,
+            "ordenes_venta":         query_ordenes,
+            "solicitudes_compras":   query_solicitudes,
+            "solicitudes_traslados": query_traslados,
+            "facturas_reserva":      query_facturas,
+            "notas_credito":         query_notas,
+        }
+        queries_pesadas = {
+            "ventas_netas":     query_ventas_netas,
+            "bonos_pagos":      query_bonos_pagos,
+            "bonos_anticipos":  query_bonos_anticipos,
+        }
 
-        conexion_sap.close()
+        dfs = {}
+        _t_sap = time.perf_counter()
+        print("\n--- EXTRACCIÓN SAP ---")
+        try:
+            for nom, q in queries_livianas.items():
+                _t = time.perf_counter()
+                dfs[nom] = pd.read_sql(q, conexion_sap)
+                print(f"SAP  {nom:24s} {len(dfs[nom]):>10,} filas  {time.perf_counter()-_t:7.1f}s")
+        finally:
+            try:
+                conexion_sap.close()
+                print(f"SAP TOTAL LECTURA: {time.perf_counter()-_t_sap:.1f}s")
+            except Exception:
+                pass
+
+        for nom, q in queries_pesadas.items():
+            if SAP_TRAMOS_MES:
+                plantilla = (q.replace(FECHA_INICIO_AUDITORIA, _TOK_D)
+                              .replace(FECHA_FIN_AUDITORIA, _TOK_H))
+                dfs[nom] = _leer_sap_tramos(
+                    plantilla, _TOK_D, _TOK_H,
+                    FECHA_INICIO_AUDITORIA, FECHA_FIN_AUDITORIA, nom)
+            else:
+                _t = time.perf_counter()
+                con = _conectar_sap()
+                try:
+                    dfs[nom] = pd.read_sql(q, con)
+                finally:
+                    try:
+                        con.close()
+                    except Exception:
+                        pass
+                print(f"SAP  {nom:24s} {len(dfs[nom]):>10,} filas  {time.perf_counter()-_t:7.1f}s")
+
+        print(f"SAP  {'TOTAL LECTURA':24s} {'':>10s}       {time.perf_counter()-_t_sap:7.1f}s")
 
         # ============================================================
-        # 3. CONEXIÓN A POSTGRES Y CARGA DE DATOS
+        # 3. CARGA EN POSTGRES — camino rápido (DROP + CREATE + COPY)
+        #    ⚠️ Las vistas se retiran durante la carga: usar de noche o
+        #       cuando no haya usuarios conectados.
         # ============================================================
         pg_engine = create_engine(CADENA_CONEXION_PG)
 
-        sql_vista_rem = """CREATE OR REPLACE VIEW sap_raw.vw_remisiones_con_rangos AS SELECT r.*, sap_raw.calcular_rango_dias(r."Fecha_Contabilizacion"::date) AS "Rango_Dias" FROM sap_raw.remisiones r;"""
-        sql_vista_cot = """CREATE OR REPLACE VIEW sap_raw.vw_cotizaciones_con_rangos AS SELECT c.*, sap_raw.calcular_rango_dias(c."Fecha_Contabilizacion"::date) AS "Rango_Dias" FROM sap_raw.cotizaciones c;"""
-        sql_vista_ord = """CREATE OR REPLACE VIEW sap_raw.vw_ordenes_venta_con_rangos AS SELECT o.*, sap_raw.calcular_rango_dias(o."Fecha_Contabilizacion"::date) AS "Rango_Dias" FROM sap_raw.ordenes_venta o;"""
-        sql_vista_sol = """CREATE OR REPLACE VIEW sap_raw.vw_solicitudes_compras_con_rangos AS SELECT s.*, sap_raw.calcular_rango_dias(s."Fecha_Contabilizacion"::date) AS "Rango_Dias" FROM sap_raw.solicitudes_compras s;"""
-        sql_vista_tra = """CREATE OR REPLACE VIEW sap_raw.vw_solicitudes_traslados_con_rangos AS SELECT s.*, sap_raw.calcular_rango_dias(s."Fecha_Contabilizacion"::date) AS "Rango_Dias" FROM sap_raw.solicitudes_traslados s;"""
-        sql_vista_fac = """CREATE OR REPLACE VIEW sap_raw.vw_facturas_reserva_con_rangos AS SELECT f.*, sap_raw.calcular_rango_dias(f."Fecha_Contabilizacion"::date) AS "Rango_Dias" FROM sap_raw.facturas_reserva f;"""
-        sql_vista_nc = """CREATE OR REPLACE VIEW sap_raw.vw_notas_credito_con_rangos AS SELECT n.*, sap_raw.calcular_rango_dias(n."Fecha_Contabilizacion"::date) AS "Rango_Dias" FROM sap_raw.notas_credito n;"""
-        sql_vista_ventas = """CREATE OR REPLACE VIEW sap_raw.vw_ventas_netas_con_rangos AS SELECT v.*, sap_raw.calcular_rango_dias(v."fecha_contabilizacion"::date) AS "Rango_Dias" FROM sap_raw.ventas_netas v;"""
+        sql_vistas = {
+            "vw_remisiones_con_rangos": 'SELECT r.*, sap_raw.calcular_rango_dias(r."Fecha_Contabilizacion"::date) AS "Rango_Dias" FROM sap_raw.remisiones r',
+            "vw_cotizaciones_con_rangos": 'SELECT c.*, sap_raw.calcular_rango_dias(c."Fecha_Contabilizacion"::date) AS "Rango_Dias" FROM sap_raw.cotizaciones c',
+            "vw_ordenes_venta_con_rangos": 'SELECT o.*, sap_raw.calcular_rango_dias(o."Fecha_Contabilizacion"::date) AS "Rango_Dias" FROM sap_raw.ordenes_venta o',
+            "vw_solicitudes_compras_con_rangos": 'SELECT s.*, sap_raw.calcular_rango_dias(s."Fecha_Contabilizacion"::date) AS "Rango_Dias" FROM sap_raw.solicitudes_compras s',
+            "vw_solicitudes_traslados_con_rangos": 'SELECT s.*, sap_raw.calcular_rango_dias(s."Fecha_Contabilizacion"::date) AS "Rango_Dias" FROM sap_raw.solicitudes_traslados s',
+            "vw_facturas_reserva_con_rangos": 'SELECT f.*, sap_raw.calcular_rango_dias(f."Fecha_Contabilizacion"::date) AS "Rango_Dias" FROM sap_raw.facturas_reserva f',
+            "vw_notas_credito_con_rangos": 'SELECT n.*, sap_raw.calcular_rango_dias(n."Fecha_Contabilizacion"::date) AS "Rango_Dias" FROM sap_raw.notas_credito n',
+            "vw_ventas_netas_con_rangos": 'SELECT v.*, sap_raw.calcular_rango_dias(v."fecha_contabilizacion"::date) AS "Rango_Dias" FROM sap_raw.ventas_netas v',
+        }
 
-        with pg_engine.begin() as pg_conn:
-            pg_conn.execute(text("DROP VIEW IF EXISTS sap_raw.vw_remisiones_con_rangos CASCADE;"))
-            pg_conn.execute(text("DROP VIEW IF EXISTS sap_raw.vw_cotizaciones_con_rangos CASCADE;"))
-            pg_conn.execute(text("DROP VIEW IF EXISTS sap_raw.vw_ordenes_venta_con_rangos CASCADE;"))
-            pg_conn.execute(text("DROP VIEW IF EXISTS sap_raw.vw_solicitudes_compras_con_rangos CASCADE;"))
-            pg_conn.execute(text("DROP VIEW IF EXISTS sap_raw.vw_solicitudes_traslados_con_rangos CASCADE;"))
-            pg_conn.execute(text("DROP VIEW IF EXISTS sap_raw.vw_facturas_reserva_con_rangos CASCADE;"))
-            pg_conn.execute(text("DROP VIEW IF EXISTS sap_raw.vw_notas_credito_con_rangos CASCADE;"))
-            pg_conn.execute(text("DROP VIEW IF EXISTS sap_raw.vw_ventas_netas_con_rangos CASCADE;"))
+        with pg_engine.begin() as c:
+            for v in sql_vistas:
+                c.execute(text(f"DROP VIEW IF EXISTS sap_raw.{v} CASCADE"))
 
-        df_remisiones.to_sql('remisiones', pg_engine, schema='sap_raw', if_exists='replace', index=False)
-        df_colaboradores.to_sql('colaboradores', pg_engine, schema='sap_raw', if_exists='replace', index=False)
-        df_cotizaciones.to_sql('cotizaciones', pg_engine, schema='sap_raw', if_exists='replace', index=False)
-        df_ordenes.to_sql('ordenes_venta', pg_engine, schema='sap_raw', if_exists='replace', index=False)
-        df_solicitudes.to_sql('solicitudes_compras', pg_engine, schema='sap_raw', if_exists='replace', index=False)
-        df_traslados.to_sql('solicitudes_traslados', pg_engine, schema='sap_raw', if_exists='replace', index=False)
-        df_facturas.to_sql('facturas_reserva', pg_engine, schema='sap_raw', if_exists='replace', index=False)
-        df_notas.to_sql('notas_credito', pg_engine, schema='sap_raw', if_exists='replace', index=False)
-        df_ventas_netas.to_sql('ventas_netas', pg_engine, schema='sap_raw', if_exists='replace', index=False)
-        df_bonos_pagos.to_sql('bonos_pagos', pg_engine, schema='sap_raw', if_exists='replace', index=False)
-        df_bonos_anticipos.to_sql('bonos_anticipos', pg_engine, schema='sap_raw', if_exists='replace', index=False)
+        _t_pg = time.perf_counter()
+        print("\n--- CARGA POSTGRES ---")
+        for nom, df in dfs.items():
+            _t = time.perf_counter()
+            df.head(0).to_sql(nom, pg_engine, schema="sap_raw",
+                              if_exists="replace", index=False)   # DROP+CREATE: instantáneo, sin índices
+            _copy_bulk(pg_engine, df, nom)                        # COPY: masivo
+            print(f"PG   {nom:24s} {len(df):>10,} filas  {time.perf_counter()-_t:7.1f}s")
+        print(f"PG   {'TOTAL ESCRITURA':24s} {'':>10s}       {time.perf_counter()-_t_pg:7.1f}s")
 
-        with pg_engine.begin() as pg_conn:
-            pg_conn.execute(text(sql_vista_rem))
-            pg_conn.execute(text(sql_vista_cot))
-            pg_conn.execute(text(sql_vista_ord))
-            pg_conn.execute(text(sql_vista_sol))
-            pg_conn.execute(text(sql_vista_tra))
-            pg_conn.execute(text(sql_vista_fac))
-            pg_conn.execute(text(sql_vista_nc))
-            pg_conn.execute(text(sql_vista_ventas))
-
-            pg_conn.execute(text("CREATE INDEX IF NOT EXISTS idx_ventas_fecha ON sap_raw.ventas_netas (fecha_contabilizacion)"))
-            pg_conn.execute(text("CREATE INDEX IF NOT EXISTS idx_ventas_almacen ON sap_raw.ventas_netas (codigo_almacen)"))
-            pg_conn.execute(text("CREATE INDEX IF NOT EXISTS idx_ventas_vendedor ON sap_raw.ventas_netas (codigo_vendedor)"))
-            pg_conn.execute(text("CREATE INDEX IF NOT EXISTS idx_bonos_fecha ON sap_raw.bonos_pagos (fecha_pago)"))
-            pg_conn.execute(text("CREATE INDEX IF NOT EXISTS idx_ant_fecha ON sap_raw.bonos_anticipos (fecha_recibo_pago)"))
+        _t_idx = time.perf_counter()
+        with pg_engine.begin() as c:
+            for v, cuerpo in sql_vistas.items():
+                c.execute(text(f"CREATE OR REPLACE VIEW sap_raw.{v} AS {cuerpo}"))
+            for idx in (
+                "CREATE INDEX IF NOT EXISTS idx_ventas_fecha ON sap_raw.ventas_netas (fecha_contabilizacion)",
+                "CREATE INDEX IF NOT EXISTS idx_ventas_almacen ON sap_raw.ventas_netas (codigo_almacen)",
+                "CREATE INDEX IF NOT EXISTS idx_ventas_vendedor ON sap_raw.ventas_netas (codigo_vendedor)",
+                "CREATE INDEX IF NOT EXISTS idx_bonos_fecha ON sap_raw.bonos_pagos (fecha_pago)",
+                "CREATE INDEX IF NOT EXISTS idx_ant_fecha ON sap_raw.bonos_anticipos (fecha_recibo_pago)",
+            ):
+                c.execute(text(idx))
+        print(f"PG   {'VISTAS + ÍNDICES':24s} {'':>10s}       {time.perf_counter()-_t_idx:7.1f}s")
+        print(f"\n⏱️ TOTAL SINCRONIZACIÓN {time.perf_counter()-_t0:.1f}s\n")
 
         return True
     except Exception as e:
