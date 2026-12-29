@@ -289,70 +289,69 @@ tarjetas([
 # TABLA DE PAGOS (réplica Power BI; en modo Ejecutivos muestra el Comercial)
 # ============================================================
 st.markdown('<div class="section-header"><h3>Detalle de Pagos Aplicados</h3>'
-            '<p>pagos aplicados en el mes con liquidación OK</p></div>',
+            '<p>Una fila por aplicación (recibo → factura). Incluye NIT, cliente, vendedor y fechas.</p></div>',
             unsafe_allow_html=True)
 
-agg_map = {
-    "Almacen": ("nombre_almacen", "first"),
-    "Suma_de_Total_Pagado": ("total_pagado", "sum"),
-    "Suma_de_Total_Factura_Original": ("total_factura_original", "sum"),
-    "Suma_de_Monto_Validado": ("monto_validado", "sum"),
-    "Suma_de_Valor_Base": ("valor_base", "sum"),
-    "Suma_de_Liquidacion_Ok": ("liquidacion_ok", "sum"),
-}
-if modo != "Almacenes":
-    agg_map["Comercial"] = ("nom_empleado", "first")
-
 dfp["pago_nro"] = dfp["pago_nro"].astype(str)
+dfp["nro_factura"] = dfp["nro_factura"].astype(str)
+dfp["tasa_pct"] = dfp["tasa"] * 100.0
+dfp["pct_bono_pct"] = dfp["pct_bono"] * 100.0
 
-tabla = dfp.groupby(["pago_nro", "estado_comision"], as_index=False).agg(**agg_map).sort_values("pago_nro")
+cols_linea = ["pago_nro", "codigo_cliente", "nombre_cliente", "nom_empleado",
+              "nombre_almacen", "nro_factura", "fecha_factura", "fecha_pago",
+              "fecha_aplicacion", "dias_pago", "tasa_pct", "pct_bono_pct",
+              "monto_aplicado", "monto_validado", "valor_base", "liquidacion_ok",
+              "total_pagado", "total_factura_original", "estado_comision"]
+tabla = dfp[cols_linea].copy().sort_values(["fecha_pago", "pago_nro", "nro_factura"])
+
+# Totales correctos: montos de línea se suman por fila; totales de recibo/factura
+# se suman UNA sola vez por documento para no duplicar.
+tot_pagado = float(dfp.drop_duplicates("pago_nro")["total_pagado"].sum())
+tot_factura = float(dfp.drop_duplicates("nro_factura")["total_factura_original"].sum())
 fila_total = pd.DataFrame([{
-    "pago_nro": "Total",
-    "estado_comision": "",
-    **({"Comercial": ""} if modo != "Almacenes" else {}),
-    "Almacen": "",
-    "Suma_de_Total_Pagado": tabla["Suma_de_Total_Pagado"].sum(),
-    "Suma_de_Total_Factura_Original": tabla["Suma_de_Total_Factura_Original"].sum(),
-    "Suma_de_Monto_Validado": tabla["Suma_de_Monto_Validado"].sum(),
-    "Suma_de_Valor_Base": tabla["Suma_de_Valor_Base"].sum(),
-    "Suma_de_Liquidacion_Ok": tabla["Suma_de_Liquidacion_Ok"].sum(),
+    "pago_nro": "Total", "codigo_cliente": "", "nombre_cliente": "", "nom_empleado": "",
+    "nombre_almacen": "", "nro_factura": "", "fecha_factura": pd.NaT, "fecha_pago": pd.NaT,
+    "fecha_aplicacion": pd.NaT, "dias_pago": None, "tasa_pct": None, "pct_bono_pct": None,
+    "monto_aplicado": tabla["monto_aplicado"].sum(),
+    "monto_validado": tabla["monto_validado"].sum(),
+    "valor_base": tabla["valor_base"].sum(),
+    "liquidacion_ok": tabla["liquidacion_ok"].sum(),
+    "total_pagado": tot_pagado, "total_factura_original": tot_factura, "estado_comision": "",
 }])
-
 tabla_mostrar = pd.concat([tabla, fila_total], ignore_index=True)
-
-rename_pagos = {
-    "pago_nro": "Pago Nro",
-    "estado_comision": "Estado Comisión",
-    "Comercial": "Comercial",
-    "Almacen": "Almacén",
-    "Suma_de_Total_Pagado": "Suma de Total Pagado",
-    "Suma_de_Total_Factura_Original": "Suma de Total Factura Original",
-    "Suma_de_Monto_Validado": "Suma de Monto Validado",
-    "Suma_de_Valor_Base": "Suma de Valor Base",
-    "Suma_de_Liquidacion_Ok": "Suma de Liquidacion Ok",
-}
-
-cols_pagos = ["pago_nro", "estado_comision"]
-cols_pagos += ["Comercial"] if modo != "Almacenes" else ["Almacen"]
-cols_pagos += ["Suma_de_Total_Pagado", "Suma_de_Total_Factura_Original",
-               "Suma_de_Monto_Validado", "Suma_de_Valor_Base", "Suma_de_Liquidacion_Ok"]
 
 with st.container(border=True):
     st.dataframe(
-        tabla_mostrar[cols_pagos].rename(columns=rename_pagos),
-        use_container_width=True,
-        hide_index=True,
-        height=560,
+        tabla_mostrar.rename(columns={
+            "pago_nro": "Pago Nro", "codigo_cliente": "NIT Cliente", "nombre_cliente": "Cliente",
+            "nom_empleado": "Vendedor", "nombre_almacen": "Almacén", "nro_factura": "Factura Nro",
+            "fecha_factura": "Fecha Factura", "fecha_pago": "Fecha Pago",
+            "fecha_aplicacion": "Fecha Aplicación", "dias_pago": "Días Pago",
+            "tasa_pct": "Tasa %", "pct_bono_pct": "% Bono",
+            "monto_aplicado": "Monto Aplicado", "monto_validado": "Monto Validado",
+            "valor_base": "Valor Base", "liquidacion_ok": "Liquidación OK",
+            "total_pagado": "Total Recibo (ref)", "total_factura_original": "Total Factura (ref)",
+            "estado_comision": "Estado Comisión",
+        }),
+        use_container_width=True, hide_index=True, height=560,
         column_config={
-            "Comercial": st.column_config.TextColumn(width="medium"),
-            "Almacén": st.column_config.TextColumn(width="medium"),
-            "Suma de Total Pagado": st.column_config.NumberColumn(format="$%,.2f"),
-            "Suma de Total Factura Original": st.column_config.NumberColumn(format="$%,.2f"),
-            "Suma de Monto Validado": st.column_config.NumberColumn(format="$%,.2f"),
-            "Suma de Valor Base": st.column_config.NumberColumn(format="$%,.2f"),
-            "Suma de Liquidacion Ok": st.column_config.NumberColumn(format="$%,.2f"),
+            "Fecha Factura": st.column_config.DateColumn(format="DD/MM/YYYY"),
+            "Fecha Pago": st.column_config.DateColumn(format="DD/MM/YYYY"),
+            "Fecha Aplicación": st.column_config.DateColumn(format="DD/MM/YYYY"),
+            "Días Pago": st.column_config.NumberColumn(format="%d"),
+            "Tasa %": st.column_config.NumberColumn(format="%.2f%%"),
+            "% Bono": st.column_config.NumberColumn(format="%.2f%%"),
+            "Monto Aplicado": st.column_config.NumberColumn(format="$%,.2f"),
+            "Monto Validado": st.column_config.NumberColumn(format="$%,.2f"),
+            "Valor Base": st.column_config.NumberColumn(format="$%,.2f"),
+            "Liquidación OK": st.column_config.NumberColumn(format="$%,.2f"),
+            "Total Recibo (ref)": st.column_config.NumberColumn(format="$%,.2f"),
+            "Total Factura (ref)": st.column_config.NumberColumn(format="$%,.2f"),
         },
     )
+st.caption("Una fila por aplicación recibo→factura. 'Total Recibo (ref)' y 'Total Factura (ref)' son "
+           "valores de referencia del documento: en la fila Total se suman una sola vez por documento. "
+           "Los montos de línea (Aplicado / Validado / Base / Liquidación) sí se suman por fila.")
 
 # ============================================================
 # 🎁 TABLA DE ANTICIPOS
@@ -365,10 +364,19 @@ if ant.empty:
     st.info("Sin anticipos en el rango y filtros seleccionados.")
 else:
     ant["pago_nro"] = ant["pago_nro"].astype(str)
+
     grupo = ant.groupby("pago_nro").agg(
         Estado=("estado_anticipo", "first"),
         Pedido=("pedido_abierto", "first"),
         Almacen=("nombre_almacen", "first"),
+        NIT=("codigo_cliente", "first"),
+        Cliente=("nombre_cliente", "first"),
+        FechaRecibo=("fecha_recibo_pago", "first"),
+        FechaAplicacion=("fecha_aplicacion", "min"),
+        FechaFactura=("fecha_factura", "min"),
+        NroFacturas=("nro_factura_aplicada", "nunique"),
+        Facturas=("nro_factura_aplicada",
+                  lambda s: ", ".join(sorted({str(x) for x in s if pd.notna(x)}))),
         total_pago_original=("total_pago_original", "first"),
         monto_aplicado=("monto_aplicado", "sum"),
         saldo_a_cuenta=("saldo_a_cuenta", "first"),
@@ -390,16 +398,15 @@ else:
         pagos_liq_total = float(dfp["liquidacion_ok"].sum())
         
         # 1. Se agregan Estado y Pedido a la tabla
-        tabla_ant = grupo[["pago_nro", "Estado", "Pedido", "Almacen", "total_pago_original", "monto_aplicado",
-                           "saldo_a_cuenta", "monto_final", "liquidacion_ok"]].copy()
+        tabla_ant = grupo[["pago_nro", "Estado", "Pedido", "Almacen", "NIT", "Cliente",
+                           "FechaRecibo", "FechaAplicacion", "FechaFactura", "NroFacturas", "Facturas",
+                           "total_pago_original", "monto_aplicado", "saldo_a_cuenta",
+                           "monto_final", "liquidacion_ok"]].copy()
         tabla_ant["Valor_Bono"] = pagos_liq_total + tabla_ant["liquidacion_ok"]
-        
-        # 2. Se agregan vacíos en la fila Total para que no rompa
         fila_total_ant = pd.DataFrame([{
-            "pago_nro": "Total",
-            "Estado": "",
-            "Pedido": "",
-            "Almacen": "",
+            "pago_nro": "Total", "Estado": "", "Pedido": "", "Almacen": "", "NIT": "", "Cliente": "",
+            "FechaRecibo": pd.NaT, "FechaAplicacion": pd.NaT, "FechaFactura": pd.NaT,
+            "NroFacturas": None, "Facturas": "",
             "total_pago_original": tabla_ant["total_pago_original"].sum(),
             "monto_aplicado": tabla_ant["monto_aplicado"].sum(),
             "saldo_a_cuenta": tabla_ant["saldo_a_cuenta"].sum(),
@@ -407,31 +414,31 @@ else:
             "liquidacion_ok": tabla_ant["liquidacion_ok"].sum(),
             "Valor_Bono": pagos_liq_total + tabla_ant["liquidacion_ok"].sum(),
         }])
-        
         tabla_ant_mostrar = pd.concat([tabla_ant, fila_total_ant], ignore_index=True)
-        
         with st.container(border=True):
             st.dataframe(
-                # 3. Se mapean los nuevos nombres
                 tabla_ant_mostrar.rename(columns={
-                    "pago_nro": "Pago Nro",
-                    "Estado": "Estado anticipo",
-                    "Pedido": "Pedido abierto (SAP)",
-                    "Almacen": "Almacén",
+                    "pago_nro": "Pago Nro", "Estado": "Estado anticipo", "Pedido": "Pedido abierto (SAP)",
+                    "Almacen": "Almacén", "NIT": "NIT Cliente", "Cliente": "Cliente",
+                    "FechaRecibo": "Fecha Recibo", "FechaAplicacion": "Fecha Aplicación",
+                    "FechaFactura": "Fecha Factura", "NroFacturas": "N° Facturas", "Facturas": "Facturas",
                     "total_pago_original": "Suma de Total Pago Original",
                     "monto_aplicado": "Suma de Monto Aplicado",
                     "saldo_a_cuenta": "Suma de Saldo a Cuenta",
                     "monto_final": "Suma de Monto Final",
-                    "liquidacion_ok": "Suma de Liquidacion Ok",
-                    "Valor_Bono": "Valor Bono",
+                    "liquidacion_ok": "Suma de Liquidacion Ok", "Valor_Bono": "Valor Bono",
                 }),
-                use_container_width=True,
-                hide_index=True,
-                height=420,
+                use_container_width=True, hide_index=True, height=420,
                 column_config={
                     "Estado anticipo": st.column_config.TextColumn(width="small"),
                     "Pedido abierto (SAP)": st.column_config.TextColumn(width="medium"),
                     "Almacén": st.column_config.TextColumn(width="medium"),
+                    "NIT Cliente": st.column_config.TextColumn(width="small"),
+                    "Cliente": st.column_config.TextColumn(width="medium"),
+                    "Fecha Recibo": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                    "Fecha Aplicación": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                    "Fecha Factura": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                    "N° Facturas": st.column_config.NumberColumn(format="%d"),
                     "Suma de Total Pago Original": st.column_config.NumberColumn(format="$%,.2f"),
                     "Suma de Monto Aplicado": st.column_config.NumberColumn(format="$%,.2f"),
                     "Suma de Saldo a Cuenta": st.column_config.NumberColumn(format="$%,.2f"),
@@ -440,6 +447,8 @@ else:
                     "Valor Bono": st.column_config.NumberColumn(format="$%,.2f"),
                 },
             )
+        st.caption("Fecha Aplicación / Fecha Factura muestran la más antigua cuando un recibo tiene varias "
+                   "aplicaciones; el detalle completo de facturas está en la columna 'Facturas'.")
         
         # 4. Nuevo Control de no duplicidad (reemplaza tu bloque de auditoría viejo)
         if "liq_anticipo_total" in ant.columns:
@@ -475,46 +484,48 @@ if dfc.empty:
     st.info("Sin pagos consolidados en el rango y filtros seleccionados.")
 else:
     dfc["pago_nro"] = dfc["pago_nro"].astype(str)
+    if not ant.empty:
+        _a = ant.copy()
+        _a["pago_nro"] = _a["pago_nro"].astype(str)
+        extra = _a.groupby("pago_nro").agg(
+            fecha_aplicacion_min=("fecha_aplicacion", "min"),
+            facturas=("nro_factura_aplicada",
+                      lambda s: ", ".join(sorted({str(x) for x in s if pd.notna(x)}))),
+        ).reset_index()
+        dfc = dfc.merge(extra, on="pago_nro", how="left")
+    else:
+        dfc["fecha_aplicacion_min"] = pd.NaT
+        dfc["facturas"] = ""
+
     tabla_cons = dfc[[
-        "pago_nro", "fecha_recibo", "nombre_almacen", "nombre_cliente",
+        "pago_nro", "codigo_cliente", "nombre_cliente", "fecha_recibo",
+        "fecha_aplicacion_min", "facturas", "nombre_almacen",
         "pr", "vr_aplicado", "diferencia", "n_facturas", "n_aplicaciones",
     ]].copy()
     tabla_cons["descuento_liq"] = tabla_cons["diferencia"] * 0.008
-    
     fila_total_cons = pd.DataFrame([{
-        "pago_nro": "Total",
-        "fecha_recibo": pd.NaT,
-        "nombre_almacen": "",
-        "nombre_cliente": f"{len(tabla_cons)} pagos observados",
-        "pr": tabla_cons["pr"].sum(),
-        "vr_aplicado": tabla_cons["vr_aplicado"].sum(),
+        "pago_nro": "Total", "codigo_cliente": "", "nombre_cliente": f"{len(tabla_cons)} pagos observados",
+        "fecha_recibo": pd.NaT, "fecha_aplicacion_min": pd.NaT, "facturas": "", "nombre_almacen": "",
+        "pr": tabla_cons["pr"].sum(), "vr_aplicado": tabla_cons["vr_aplicado"].sum(),
         "diferencia": tabla_cons["diferencia"].sum(),
         "descuento_liq": tabla_cons["descuento_liq"].sum(),
-        "n_facturas": None,
-        "n_aplicaciones": None,
+        "n_facturas": None, "n_aplicaciones": None,
     }])
-    
     tabla_cons_mostrar = pd.concat([tabla_cons, fila_total_cons], ignore_index=True)
-    
     with st.container(border=True):
         st.dataframe(
             tabla_cons_mostrar.rename(columns={
-                "pago_nro": "Pago Nro",
-                "fecha_recibo": "Fecha Recibo",
-                "nombre_almacen": "Almacén",
-                "nombre_cliente": "Cliente",
-                "pr": "Total Recibo (PR)",
-                "vr_aplicado": "VR Aplicado",
-                "diferencia": "Diferencia",
-                "descuento_liq": "Descuento Liquidación",
-                "n_facturas": "Facturas",
+                "pago_nro": "Pago Nro", "codigo_cliente": "NIT Cliente", "nombre_cliente": "Cliente",
+                "fecha_recibo": "Fecha Recibo", "fecha_aplicacion_min": "Fecha Aplicación",
+                "facturas": "Facturas aplicadas", "nombre_almacen": "Almacén",
+                "pr": "Total Recibo (PR)", "vr_aplicado": "VR Aplicado", "diferencia": "Diferencia",
+                "descuento_liq": "Descuento Liquidación", "n_facturas": "Facturas",
                 "n_aplicaciones": "Aplicaciones",
             }),
-            use_container_width=True,
-            hide_index=True,
-            height=420,
+            use_container_width=True, hide_index=True, height=420,
             column_config={
                 "Fecha Recibo": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                "Fecha Aplicación": st.column_config.DateColumn(format="DD/MM/YYYY"),
                 "Almacén": st.column_config.TextColumn(width="medium"),
                 "Cliente": st.column_config.TextColumn(width="large"),
                 "Total Recibo (PR)": st.column_config.NumberColumn(format="$%,.2f"),
@@ -625,47 +636,57 @@ else:
                            #f"(SAP ORCT.U_pedAbierto): {', '.join(faltan['pago_nro'].astype(str).head(10))}.")
             if pac["sin_concepto"] > 0:
                 st.warning("Hay recibos a cuenta sin concepto de anticipo: no se clasifican ni como "
-                           "anticipo ni como pago a cartera.")
+                           "anticipo ni como pago a cartera.")            
 
 
-            cols_tabla = ["pago_nro", col_fecha, "nombre_almacen", "nombre_cliente",
-                        col_monto, "monto_final", "concepto_anticipo",
-                        "pedido_abierto", "es_anticipo",
-                        "estado_anticipo", "pct_bono_mes_recibo", "switch_mismo_mes", "liq_estimada"]
-            for c in ("estado_anticipo", "pct_bono_mes_recibo", "switch_mismo_mes"):
+            cols_tabla = ["pago_nro", "codigo_cliente", col_fecha, "nombre_almacen", "nombre_cliente",
+                          "fecha_aplicacion", "fecha_factura", "nro_factura_aplicada",
+                          col_monto, "monto_final", "valor_base", "concepto_anticipo",
+                          "pedido_abierto", "es_anticipo", "estado_anticipo",
+                          "pct_bono_mes_recibo", "switch_mismo_mes",
+                          "liq_aplicada", "liq_estimada", "liq_anticipo_total"]
+            for c in ("estado_anticipo", "pct_bono_mes_recibo", "switch_mismo_mes",
+                      "liq_aplicada", "liq_anticipo_total", "valor_base",
+                      "fecha_aplicacion", "fecha_factura", "nro_factura_aplicada", "codigo_cliente"):
                 if c not in df_pac.columns:
                     df_pac[c] = None
-            
-            # Asegurar que las columnas existan para no romper el dataframe
             for c in cols_tabla:
                 if c not in df_pac.columns:
                     if c == "monto_final" and "saldo_a_cuenta" in df_pac.columns:
                         df_pac["monto_final"] = df_pac["saldo_a_cuenta"]
                     else:
                         df_pac[c] = None
-
             st.dataframe(
                 df_pac[cols_tabla].rename(columns={
-                    "pago_nro": "Recibo", col_fecha: "Fecha",
+                    "pago_nro": "Recibo", "codigo_cliente": "NIT Cliente", col_fecha: "Fecha Recibo",
                     "nombre_almacen": "Almacén", "nombre_cliente": "Cliente",
-                    col_monto: "Valor Recibo", "monto_final": "Saldo a Cuenta",
+                    "fecha_aplicacion": "Fecha Aplicación", "fecha_factura": "Fecha Factura",
+                    "nro_factura_aplicada": "Factura Aplicada",
+                    col_monto: "Valor Recibo", "monto_final": "Saldo a Cuenta", "valor_base": "Valor Base",
                     "concepto_anticipo": "Concepto (U_NAL_Tipo_Pago)",
                     "pedido_abierto": "Pedido Abierto (U_pedAbierto)",
-                    "es_anticipo": "¿Cuenta como Anticipo?", "liq_estimada": "LIQ Estimada (info)", 
-                    "estado_anticipo": "Estado",
-                    "pct_bono_mes_recibo": "% bono mes recibo",
-                    "switch_mismo_mes": "Switch MM",}),
+                    "es_anticipo": "¿Cuenta como Anticipo?",
+                    "estado_anticipo": "Estado", "pct_bono_mes_recibo": "% bono mes recibo",
+                    "switch_mismo_mes": "Switch MM",
+                    "liq_aplicada": "Liq. Aplicada", "liq_estimada": "Liq. Estimada (info)",
+                    "liq_anticipo_total": "Liq. Total Anticipo",
+                }),
                 use_container_width=True, hide_index=True, height=400,
                 column_config={
-                    "Fecha": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                    "Fecha Recibo": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                    "Fecha Aplicación": st.column_config.DateColumn(format="DD/MM/YYYY"),
+                    "Fecha Factura": st.column_config.DateColumn(format="DD/MM/YYYY"),
                     "Almacén": st.column_config.TextColumn(width="medium"),
                     "Cliente": st.column_config.TextColumn(width="large"),
                     "Valor Recibo": st.column_config.NumberColumn(format="$%,.2f"),
                     "Saldo a Cuenta": st.column_config.NumberColumn(format="$%,.2f"),
-                    "LIQ Estimada (info)": st.column_config.NumberColumn(format="$%,.2f"),
+                    "Valor Base": st.column_config.NumberColumn(format="$%,.2f"),
+                    "Liq. Aplicada": st.column_config.NumberColumn(format="$%,.2f"),
+                    "Liq. Estimada (info)": st.column_config.NumberColumn(format="$%,.2f"),
+                    "Liq. Total Anticipo": st.column_config.NumberColumn(format="$%,.2f"),
                     "¿Cuenta como Anticipo?": st.column_config.CheckboxColumn(),
                     "Estado": st.column_config.TextColumn(width="medium"),
-                    "% bono mes recibo": st.column_config.NumberColumn(format="%.2f%%"),
+                    "% bono mes recibo": st.column_config.NumberColumn(format="%.2f"),
                     "Switch MM": st.column_config.CheckboxColumn(),
                 })
 
